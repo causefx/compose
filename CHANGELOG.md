@@ -1,5 +1,6 @@
 # Changelog
 
+### 2.3.0 enable and disable take an app name to turn one app in a service on or off
 ### 2.2.4 schedule list hides log paths; dc schedule logs shows them
 ### 2.2.3 host list shows a spinner while probing each host
 ### 2.2.2 archive refuses services that are up; enabled-but-down asks to disable first

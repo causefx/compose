@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.2.4
-### ChangeNotes: schedule list hides log paths; dc schedule logs shows them.
+VERSION=v2.3.0
+### ChangeNotes: enable and disable can turn one app in a service on or off.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -148,8 +148,8 @@ nextport|j|NextPort|||Show the next free host port
 df|j|Disk|||Show Docker disk usage
 clean|j|Clean||--yes|Remove unused images, cache, containers, networks, and volumes
 # @group Services
-enable|sd|Toggle|enable||Enable service(s)
-disable|sd|Toggle|disable||Disable service(s)
+enable|sd|Toggle|enable||Enable service(s), or one app: enable <service> <app>
+disable|sd|Toggle|disable||Disable service(s), or one app: disable <service> <app>
 archive|sd|Archive|||Archive service(s); refuses up, can disable when down
 unarchive|sd|Unarchive|||Restore archived service(s)
 create|s|Create|||Create service
@@ -726,7 +726,7 @@ HasServiceEnv() {
 }
 
 List() {
-    local dir path status env_label env_color width row kind prev="" mark mark_color
+    local dir path status env_label env_color width row kind prev="" mark mark_color off
     local -a names=() en_rows=() dis_rows=() ar_rows=()
     Banner "list"
     LoadProjectStatus
@@ -738,11 +738,13 @@ List() {
         env_label="-"
         HasServiceEnv "$dir" && env_label="yes"
         if [ -f "$dir/$COMPOSE_FILE" ]; then
-            en_rows+=("enabled|$path|$env_label|$status")
+            off="$(DisabledApps "$dir/$COMPOSE_FILE" | tr '\n' ' ')"
+            en_rows+=("enabled|$path|$env_label|$status|${off% }")
             names+=("$path")
         fi
         if [ -f "$dir/$COMPOSE_FILE_DISABLED" ]; then
-            dis_rows+=("disabled|$path|$env_label|$status")
+            off="$(DisabledApps "$dir/$COMPOSE_FILE_DISABLED" | tr '\n' ' ')"
+            dis_rows+=("disabled|$path|$env_label|$status|${off% }")
             names+=("$path")
         fi
     done < <(ServiceDirs)
@@ -765,7 +767,7 @@ List() {
         3 "env" \
         "containers" "$c_reset"
     for row in "${en_rows[@]}" "${dis_rows[@]}" "${ar_rows[@]}"; do
-        IFS='|' read -r kind path env_label status <<<"$row"
+        IFS='|' read -r kind path env_label status off <<<"$row"
         [[ -n "$prev" && "$kind" != "$prev" ]] && printf "\n  %b%s%b\n" "$c_dim" "$kind" "$c_reset"
         prev="$kind"
         case "$kind" in
@@ -775,22 +777,40 @@ List() {
         esac
         env_color="$c_dim"
         [[ "$env_label" == "yes" ]] && env_color="$c_teal"
-        printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %b%s%b\n" \
+        printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %b%s%b" \
             "$mark_color" "$mark" "$c_reset" \
             "$width" "$path" \
             "$c_dim" "$c_reset" \
             "$env_color" 3 "$env_label" "$c_reset" \
             "$c_dim" "$c_reset" \
             "$STATUS_COLOR" "$status" "$c_reset"
+        [[ -n "$off" ]] && printf "  %b· off: %s%b" "$c_dim" "${off// /, }" "$c_reset"
+        printf "\n"
     done
     printf "\n"
     Say info "${#en_rows[@]} enabled · ${#dis_rows[@]} disabled · ${#ar_rows[@]} archived"
 }
 
+# Toggle <enable|disable>: the whole service, or one app when an app name
+# follows it (dc disable media worker).
 Toggle() {
     local action="$1"
+    if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+        if [[ ${#EXTRA_ARGS[@]} -gt 1 ]]; then
+            Say bad "Give one app at a time."
+            Say info "dc $action ${folder:-<service>} ${EXTRA_ARGS[0]}"
+            exit 1
+        fi
+        ToggleApp "$action" "${folder:-}" "${EXTRA_ARGS[0]}"
+        return
+    fi
+    ToggleService "$action" "${folder:-}"
+}
+
+ToggleService() {
+    local action="$1"
     local folder="${2:-$folder}"
-    local fileName newFileName removeAnswer
+    local fileName newFileName removeAnswer off
     if [[ "$action" == "enable" ]]; then
         Say ok "Enabling $folder"
     else
@@ -831,6 +851,11 @@ Toggle() {
     fi
     if [[ "$action" == "enable" ]]; then
         Say ok "Service enabled."
+        off="$(DisabledApps "$APPS/$folder/$COMPOSE_FILE" | tr '\n' ' ')"
+        if [[ -n "$off" ]]; then
+            Say info "Apps still off: ${off% }"
+            Say info "dc enable $folder ${off%% *}"
+        fi
     else
         Say warn "Service disabled."
     fi
@@ -1922,6 +1947,7 @@ RunServices() {
         exit 1
     fi
     if [[ -f "$APPS/$service/$COMPOSE_FILE" ]]; then
+        ConfirmNamedApps "$APPS/$service/$COMPOSE_FILE" "$service" "$@"
         printf "%b── %s ──%b\n" "$c_blue" "$service" "$c_reset"
         RunOneCompose "$APPS/$service/$COMPOSE_FILE" "$@" || exit 1
         return
@@ -1940,6 +1966,7 @@ RunServices() {
                     exit 1
                 }
                 Say ok "Enabled $service."
+                ConfirmNamedApps "$APPS/$service/$COMPOSE_FILE" "$service" "$@"
                 printf "%b── %s ──%b\n" "$c_blue" "$service" "$c_reset"
                 RunOneCompose "$APPS/$service/$COMPOSE_FILE" "$@" || exit 1
                 return
@@ -4090,6 +4117,15 @@ Exec() {
     while IFS= read -r svc; do
         [[ -n "$svc" ]] && svcs+=("$svc")
     done < <(RunOneCompose "$file" config --services 2>/dev/null)
+    # A disabled app is missing from config --services; do not fall back to
+    # the only other app when the one named like the service is turned off.
+    while IFS= read -r s; do
+        if [[ -n "$s" && "${s,,}" == "$folder" ]]; then
+            Say warn "$s is disabled in $folder."
+            Say info "dc enable $folder $s"
+            exit 1
+        fi
+    done < <(DisabledApps "$file")
     svc=""
     for s in "${svcs[@]}"; do
         if [[ "${s,,}" == "$folder" ]]; then
@@ -4265,16 +4301,434 @@ Create() {
     Say warn "Disabled until you edit the compose file."
 }
 
-# Compose service keys already in the file (best-effort).
+# Compose service keys already in the file (best-effort). Includes apps turned
+# off with the disabled profile, which config --services leaves out.
 ComposeServiceKeys() {
     local file="$1" key
-    if RunOneCompose "$file" config --services >/dev/null 2>&1; then
-        RunOneCompose "$file" config --services 2>/dev/null
+    {
+        if RunOneCompose "$file" --profile '*' config --services >/dev/null 2>&1; then
+            RunOneCompose "$file" --profile '*' config --services 2>/dev/null
+        else
+            grep -E '^  [A-Za-z0-9._-]+:[[:space:]]*$' "$file" 2>/dev/null | sed -E 's/^  ([^:]+):.*/\1/'
+        fi
+        ComposeApps "$file"
+    } | while IFS= read -r key; do
+        [[ -n "$key" ]] && printf '%s\n' "$key"
+    done | awk '!seen[$0]++'
+}
+
+# One app inside a service is turned off by adding the Compose profile
+# "disabled" to it. A plain up never starts a service whose profile is not
+# active, so the rest of the stack runs as usual.
+#
+# APP_PROFILE_AWK reads the services block of a compose file without a YAML
+# parser (POSIX awk, keeps CRLF line endings). Run with -v mode=... -v app=...:
+#   list     "app<TAB>1" for each app with the disabled profile, else "app<TAB>0"
+#   deps     apps that point at app (depends_on, links, volumes_from, network_mode)
+#   needs    disabled apps that app points at
+#   disable  print the file with "disabled" added to app's profiles
+#   enable   print the file with "disabled" removed from app's profiles
+# Exit 2 app not found, 3 no services block, 4 nothing to change, 5 a layout it
+# will not edit (flow block like "app: {}", alias, or a scalar profiles value).
+read -r -d '' APP_PROFILE_AWK <<'AWK' || true
+function ind(s) { match(s, /^ */); return RLENGTH }
+function blank(s) { return s ~ /^[ \t]*(#.*)?$/ }
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function unq(s) {
+    s = trim(s)
+    if (s ~ /^".*"$/ || s ~ /^'.*'$/) s = substr(s, 2, length(s) - 2)
+    return s
+}
+function val(s) {
+    sub(/[ \t]+#.*$/, "", s)
+    s = trim(s)
+    if (s ~ /^#/) s = ""
+    return s
+}
+function keyof(s,   t) {
+    t = s
+    sub(/^ +/, "", t)
+    KREST = ""
+    if (match(t, /^"[^"]*"[ \t]*:/) || match(t, /^'[^']*'[ \t]*:/) || match(t, /^[A-Za-z0-9._-]+[ \t]*:/)) {
+        KREST = substr(t, RLENGTH + 1)
+        if (KREST != "" && KREST !~ /^[ \t]/) return ""
+        t = substr(t, 1, RLENGTH - 1)
+        return unq(t)
+    }
+    return ""
+}
+function flow(v,   p, inner, parts, i, n) {
+    FN = 0
+    FTAIL = ""
+    v = trim(v)
+    if (substr(v, 1, 1) != "[") return 0
+    p = index(v, "]")
+    if (!p) return 0
+    inner = substr(v, 2, p - 2)
+    FTAIL = substr(v, p + 1)
+    n = split(inner, parts, ",")
+    for (i = 1; i <= n; i++) if (trim(parts[i]) != "") FI[++FN] = trim(parts[i])
+    return 1
+}
+function analyze(x,   a, b, i, d, v, t) {
+    a = SL[x] + 1
+    b = SL[x + 1] - 1
+    PI = -1; PL = 0; PK = ""; PN = 0; DIS = 0; DISL = 0
+    for (i = a; i <= b; i++) {
+        if (blank(L[i])) continue
+        d = ind(L[i])
+        if (PI < 0) PI = d
+        if (d != PI || keyof(L[i]) != "profiles") continue
+        PL = i
+        v = val(KREST)
+        if (v == "") PK = "block"
+        else if (flow(KREST)) {
+            PK = "flow"
+            for (t = 1; t <= FN; t++) if (unq(FI[t]) == "disabled") DIS = 1
+        } else PK = "other"
+        break
+    }
+    if (PK != "block") return
+    for (i = PL + 1; i <= b; i++) {
+        if (blank(L[i])) continue
+        d = ind(L[i])
+        t = trim(L[i])
+        if (d < PI || (d == PI && substr(t, 1, 1) != "-")) break
+        if (substr(t, 1, 1) != "-") continue
+        PIT[++PN] = i
+        if (unq(val(substr(t, 2))) == "disabled") { DIS = 1; DISL = i }
+    }
+}
+function refname(t, k) {
+    t = unq(val(t))
+    if (k != "depends_on") sub(/:.*$/, "", t)
+    return t
+}
+function refs(x, app,   a, b, i, j, d, dj, ci, k, v, t, pi) {
+    a = SL[x] + 1
+    b = SL[x + 1] - 1
+    pi = -1
+    for (i = a; i <= b; i++) {
+        if (blank(L[i])) continue
+        d = ind(L[i])
+        if (pi < 0) pi = d
+        if (d != pi) continue
+        k = keyof(L[i])
+        v = val(KREST)
+        if (k == "network_mode") { if (unq(v) == "service:" app) return 1; continue }
+        if (k != "depends_on" && k != "links" && k != "volumes_from") continue
+        if (v != "") {
+            if (flow(v)) for (j = 1; j <= FN; j++) if (refname(FI[j], k) == app) return 1
+            continue
+        }
+        ci = -1
+        for (j = i + 1; j <= b; j++) {
+            if (blank(L[j])) continue
+            dj = ind(L[j])
+            t = trim(L[j])
+            if (dj < pi || (dj == pi && substr(t, 1, 1) != "-")) break
+            if (ci < 0) ci = dj
+            if (dj != ci) continue
+            if (substr(t, 1, 1) == "-") { if (refname(substr(t, 2), k) == app) return 1 }
+            else if (keyof(L[j]) == app) return 1
+        }
+    }
+    return 0
+}
+function sp(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+{
+    s = $0
+    if (sub(/\r$/, "", s)) CR = "\r"
+    RAW[NR] = $0
+    L[NR] = s
+}
+END {
+    n = NR
+    for (i = 1; i <= n; i++) if (L[i] ~ /^services[ \t]*:[ \t]*(#.*)?$/) break
+    if (i > n) exit 3
+    ns = 0; si = -1
+    for (i = i + 1; i <= n; i++) {
+        if (blank(L[i])) continue
+        d = ind(L[i])
+        if (si < 0) { if (d == 0) break; si = d }
+        if (d < si) break
+        if (d > si) continue
+        k = keyof(L[i])
+        if (k == "") exit 5
+        ns++; SK[ns] = k; SL[ns] = i; SV[ns] = val(KREST)
+    }
+    SL[ns + 1] = i
+    if (mode == "list") {
+        for (x = 1; x <= ns; x++) { analyze(x); print SK[x] "\t" DIS }
+        exit 0
+    }
+    T = 0
+    for (x = 1; x <= ns; x++) if (SK[x] == app) { T = x; break }
+    if (!T) exit 2
+    if (mode == "deps") {
+        for (x = 1; x <= ns; x++) if (x != T && refs(x, app)) print SK[x]
+        exit 0
+    }
+    if (mode == "needs") {
+        for (x = 1; x <= ns; x++) {
+            if (x == T) continue
+            analyze(x)
+            if (DIS && refs(T, SK[x])) print SK[x]
+        }
+        exit 0
+    }
+    if (SV[T] != "" && SV[T] !~ /^&[^ \t]+$/) exit 5
+    analyze(T)
+    if (PK == "other") exit 5
+    if (PI < 0) PI = si + si
+    INS = 0; REP = 0; DEL1 = 0; DEL2 = 0
+    if (PL) { p = index(L[PL], ":"); PRE = substr(L[PL], 1, p) }
+    if (mode == "disable") {
+        if (DIS) exit 4
+        if (PK == "") { INS = SL[T]; INST = sp(PI) "profiles: [disabled]" }
+        else if (PK == "flow") {
+            t = ""
+            for (j = 1; j <= FN; j++) t = t FI[j] ", "
+            REP = PL; REPT = PRE " [" t "disabled]" FTAIL
+        } else if (PN == 0) { REP = PL; REPT = PRE " [disabled]" }
+        else { INS = PIT[PN]; INST = sp(ind(L[PIT[1]])) "- disabled" }
+    } else if (mode == "enable") {
+        if (!DIS) exit 4
+        if (PK == "flow") {
+            t = ""
+            for (j = 1; j <= FN; j++) if (unq(FI[j]) != "disabled") t = t (t == "" ? "" : ", ") FI[j]
+            if (t == "") DEL1 = PL
+            else { REP = PL; REPT = PRE " [" t "]" FTAIL }
+        } else {
+            DEL1 = DISL
+            if (PN == 1) DEL2 = PL
+        }
+    } else exit 6
+    for (i = 1; i <= n; i++) {
+        if (i == DEL1 || i == DEL2) continue
+        if (i == REP) printf "%s%s\n", REPT, CR
+        else print RAW[i]
+        if (i == INS) printf "%s%s\n", INST, CR
+    }
+}
+AWK
+
+# AppProfile <mode> <app> <compose file>: run APP_PROFILE_AWK (modes above).
+AppProfile() {
+    awk -v mode="$1" -v app="$2" "$APP_PROFILE_AWK" "$3"
+}
+
+# ComposeApps <compose file>: every app key in the services block.
+ComposeApps() {
+    AppProfile list "" "$1" 2>/dev/null | cut -f1
+}
+
+# DisabledApps <compose file>: apps that have the disabled profile.
+DisabledApps() {
+    AppProfile list "" "$1" 2>/dev/null | awk -F'\t' '$2 == 1 { print $1 }'
+}
+
+# SetAppProfile <enable|disable> <compose file> <app>: add or remove the
+# disabled profile in place (same inode, so owner and mode stay). When the file
+# passed compose config before, the new one must pass too. Return 1 on failure.
+SetAppProfile() {
+    local mode="$1" file="$2" app="$3" tmp rc base
+    base="$(basename "$file")"
+    tmp="$(mktemp "$(dirname "$file")/.dc-app.XXXXXX")" || {
+        Say bad "Could not create a temp file next to $base."
+        return 1
+    }
+    AppProfile "$mode" "$app" "$file" >"$tmp" 2>/dev/null
+    rc=$?
+    case "$rc" in
+        0) ;;
+        4) rm -f -- "$tmp"; return 0 ;;
+        2) rm -f -- "$tmp"; Say bad "No app named $app in $base."; return 1 ;;
+        5)
+            rm -f -- "$tmp"
+            Say bad "Could not edit $app in $base: its block or profiles line is not plain YAML."
+            Say info "Add or remove \"disabled\" in its profiles list by hand."
+            return 1
+            ;;
+        *) rm -f -- "$tmp"; Say bad "Could not read the services in $base."; return 1 ;;
+    esac
+    # Every profile on: apps that point at a profiled or disabled app stay valid.
+    if RunOneCompose "$file" --profile '*' config -q >/dev/null 2>&1 \
+        && ! RunOneCompose "$tmp" --profile '*' config -q >/dev/null 2>&1; then
+        rm -f -- "$tmp"
+        Say bad "The edited $base did not pass compose config. Left it unchanged."
+        return 1
+    fi
+    if ! cat -- "$tmp" >"$file"; then
+        rm -f -- "$tmp"
+        Say bad "Could not write $base."
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+# AppStillSelected <compose file> <app>: 0 when a plain up would still start
+# app, e.g. COMPOSE_PROFILES turns on "disabled" or "*".
+AppStillSelected() {
+    local out
+    out="$(RunOneCompose "$1" config --services 2>/dev/null)" || return 1
+    grep -qxF -- "$2" <<<"$out"
+}
+
+# ToggleApp <enable|disable> <service> <app>: turn one app in a service on or off.
+ToggleApp() {
+    local action="$1" name="$2" app="$3" file enabled out rc a d found=0
+    local -a apps=() on=() off=()
+    if ! ValidServiceName "$name"; then
+        Say bad "Name one service: dc $action <service> <app>"
+        exit 1
+    fi
+    if [[ ! "$app" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        Say bad "Invalid app name."
+        exit 1
+    fi
+    if [[ -d "$(ArchiveDir)/$name" && ! -d "$APPS/$name" ]]; then
+        Say bad "Service is archived."
+        Say info "dc unarchive $name"
+        exit 1
+    fi
+    RequireComposeFile "$APPS/$name"
+    file="$SVC_COMPOSE"
+    enabled="$SVC_ENABLED"
+    out="$(AppProfile list "" "$file" 2>/dev/null)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        Say bad "Could not read the services in $(basename "$file")."
+        exit 1
+    fi
+    while IFS=$'\t' read -r a d; do
+        [[ -n "$a" ]] || continue
+        apps+=("$a")
+        [[ "$a" == "$app" ]] && found=1
+        if [[ "$d" == 1 ]]; then off+=("$a"); else on+=("$a"); fi
+    done <<<"$out"
+    if [[ "$found" -eq 0 ]]; then
+        Say bad "No app named $app in $name."
+        [[ ${#apps[@]} -gt 0 ]] && Say info "Apps: ${apps[*]}"
+        exit 1
+    fi
+    if [[ "$action" == "disable" ]]; then
+        DisableApp "$name" "$file" "$enabled" "$app" "${#on[@]}" "${off[@]}"
+    else
+        EnableApp "$name" "$file" "$enabled" "$app" "${off[@]}"
+    fi
+}
+
+# DisableApp <service> <file> <enabled 0|1> <app> <apps on> [apps off...]
+DisableApp() {
+    local name="$1" file="$2" enabled="$3" app="$4" on_count="$5" answer ids a
+    local -a users=()
+    shift 5
+    for a in "$@"; do
+        if [[ "$a" == "$app" ]]; then
+            Say info "$app is already disabled in $name."
+            return 0
+        fi
+    done
+    Say warn "Disabling $app in $name"
+    if [[ "$on_count" -le 1 ]]; then
+        Say warn "$app is the last app still on in $name."
+        answer="$(Ask "Disable the whole service instead? [y/N]")"
+        if [[ "$answer" == [yY] ]]; then
+            ToggleService disable "$name"
+            return
+        fi
+        Say info "Left $app enabled."
         return 0
     fi
-    while IFS= read -r key; do
-        [[ -n "$key" ]] && printf '%s\n' "$key"
-    done < <(grep -E '^  [A-Za-z0-9._-]+:[[:space:]]*$' "$file" 2>/dev/null | sed -E 's/^  ([^:]+):.*/\1/')
+    while IFS= read -r a; do
+        [[ -n "$a" ]] && users+=("$a")
+    done < <(AppProfile deps "$app" "$file" 2>/dev/null)
+    if [[ ${#users[@]} -gt 0 ]]; then
+        Say warn "Used by: ${users[*]} (depends_on, links, volumes_from, or network_mode)."
+        Say warn "dc up $name fails while they still point at $app."
+        answer="$(Ask "Disable $app anyway? [y/N]")"
+        if [[ "$answer" != [yY] ]]; then
+            Say info "Left $app enabled."
+            return 0
+        fi
+    fi
+    if ! ids="$(RunOneCompose "$file" ps -a -q "$app" 2>/dev/null)"; then
+        Say warn "Could not check for a $app container."
+        ids=""
+    fi
+    if [[ -n "${ids//[[:space:]]/}" ]]; then
+        answer="$(Ask "$app has a container. Stop and remove it? [y/N]")"
+        if [[ "$answer" != [yY] ]]; then
+            Say info "Left $app enabled so dc can still manage its container."
+            return 0
+        fi
+        if ! RunOneCompose "$file" rm -s -f "$app"; then
+            Say bad "Could not stop $app. Left it enabled."
+            exit 1
+        fi
+        Say ok "Container removed."
+    fi
+    SetAppProfile disable "$file" "$app" || exit 1
+    Say warn "Disabled $app in $name."
+    if AppStillSelected "$file" "$app"; then
+        Say warn "Compose still selects $app. Check COMPOSE_PROFILES in your env files."
+    fi
+    [[ "$enabled" -eq 1 ]] || Say info "The service itself is disabled too."
+    Say info "dc enable $name $app"
+}
+
+# EnableApp <service> <file> <enabled 0|1> <app> [apps off...]
+EnableApp() {
+    local name="$1" file="$2" enabled="$3" app="$4" a is_off=0
+    shift 4
+    for a in "$@"; do
+        [[ "$a" == "$app" ]] && is_off=1
+    done
+    if [[ "$is_off" -eq 0 ]]; then
+        Say info "$app is already enabled in $name."
+        return 0
+    fi
+    Say ok "Enabling $app in $name"
+    SetAppProfile enable "$file" "$app" || exit 1
+    Say ok "Enabled $app in $name."
+    while IFS= read -r a; do
+        [[ -n "$a" ]] || continue
+        Say warn "$app needs $a, which is disabled."
+        Say info "dc enable $name $a"
+    done < <(AppProfile needs "$app" "$file" 2>/dev/null)
+    if [[ "$enabled" -eq 1 ]]; then
+        Say info "dc up $name"
+    else
+        Say info "The service itself is still disabled. dc enable $name"
+    fi
+}
+
+# ConfirmNamedApps <compose file> <service> <verb> [args...]: Compose starts a
+# service named on the command line even when its profile is off, so
+# dc up media worker would start a disabled worker. Ask to enable it first.
+ConfirmNamedApps() {
+    local file="$1" name="$2" verb="$3" arg off answer
+    shift 3
+    case "$verb" in
+        up|start|restart|create|run) ;;
+        *) return 0 ;;
+    esac
+    off="$(DisabledApps "$file")"
+    [[ -n "$off" ]] || return 0
+    for arg in "$@"; do
+        [[ "$arg" == -* ]] && continue
+        grep -qxF -- "$arg" <<<"$off" || continue
+        Say warn "$arg is disabled in $name."
+        answer="$(Ask "Enable $arg and $verb? [y/N]")"
+        if [[ "$answer" != [yY] ]]; then
+            Say info "Left $arg disabled."
+            exit 1
+        fi
+        SetAppProfile enable "$file" "$arg" || exit 1
+        Say ok "Enabled $arg."
+    done
 }
 
 # AddAppBlock <app key> <container name> <image> <port prefix> <folder>

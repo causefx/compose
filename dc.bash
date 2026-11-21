@@ -110,6 +110,36 @@ _dc_compose_hosts() {
     printf '%s' "${opts# }"
 }
 
+# Prints the app keys under services: in service $1's compose file
+# (enabled file first, else the disabled one).
+_dc_service_apps() {
+    local dir file name
+    dir="$(_dc_apps_dir)/$1"
+    for name in "$(_dc_env_value COMPOSE_FILE)" "$(_dc_env_value COMPOSE_FILE_DISABLED)"; do
+        if [[ -n "$name" && -f "$dir/$name" ]]; then
+            file="$dir/$name"
+            break
+        fi
+    done
+    [[ -n "$file" ]] || return 0
+    awk '
+        { sub(/\r$/, "") }
+        /^services[ \t]*:/ { s = 1; next }
+        !s || /^[ \t]*(#.*)?$/ { next }
+        /^[^ ]/ { exit }
+        {
+            match($0, /^ */)
+            if (!i) i = RLENGTH
+            if (RLENGTH != i) next
+            k = substr($0, i + 1)
+            if (k ~ /^-/) next
+            sub(/[ \t]*:.*$/, "", k)
+            gsub(/["\047]/, "", k)
+            print k
+        }
+    ' "$file"
+}
+
 _dc_completions() {
     local cur opts_a opts_s opts_arch opts_hosts apps archive dir name flags opts
     local a_name a_flags a_opts
@@ -155,6 +185,8 @@ _dc_completions() {
         COMPREPLY=( $(compgen -W "$opts_s" -- "$cur") )
     elif [[ "$COMP_CWORD" -eq 2 && -n "$opts" ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+    elif [[ "$COMP_CWORD" -eq 3 && ( "${COMP_WORDS[1]}" == "enable" || "${COMP_WORDS[1]}" == "disable" ) ]]; then
+        COMPREPLY=( $(compgen -W "$(_dc_service_apps "${COMP_WORDS[2]}")" -- "$cur") )
     elif [[ "$COMP_CWORD" -eq 3 && "${COMP_WORDS[1]}" == "move" ]]; then
         opts_hosts="$(_dc_compose_hosts)"
         COMPREPLY=( $(compgen -W "$opts_hosts" -- "$cur") )

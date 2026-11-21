@@ -64,7 +64,7 @@ dc up
 
 `up` can be scheduled. The job runs every enabled service; services already running stay unchanged.
 
-With no service name, asks whether to loop all services. Batch mode prints one brief line per service when nothing changes; Compose output stays on screen when something changes or fails. Loads the project `.env` plus any env files in that service’s folder. If the named service is **disabled**, asks to enable it and continue (`start`, `restart`, and `build` do the same).
+With no service name, asks whether to loop all services. Batch mode prints one brief line per service when nothing changes; Compose output stays on screen when something changes or fails. Loads the project `.env` plus any env files in that service’s folder. If the named service is **disabled**, asks to enable it and continue (`start`, `restart`, and `build` do the same). Apps turned off with `dc disable <service> <app>` are skipped; naming one (`dc up media worker`) asks to enable it first.
 
 ### down
 
@@ -151,7 +151,7 @@ Prefers an enabled compose file; a disabled file is allowed with a warning.
 
 ### list
 
-List service folders with Compose project status and an **env** column (`yes` when the folder has a service env file, `-` otherwise). Enabled first, then dim `disabled`, then dim `archived`. Footer counts all three.
+List service folders with Compose project status and an **env** column (`yes` when the folder has a service env file, `-` otherwise). Enabled first, then dim `disabled`, then dim `archived`. Footer counts all three. A service with apps turned off by `dc disable <service> <app>` shows them after the status (`· off: worker`).
 
 ```bash
 dc list
@@ -289,10 +289,13 @@ dc schedule add clean --yes 0 3 '*' '*' 0
 
 ### enable
 
-Rename the disabled compose file to the enabled name so Compose can manage it.
+Rename the disabled compose file to the enabled name so Compose can manage it. Lists any apps inside it that are still off.
+
+With an app name, turns one app back on instead: removes `disabled` from its `profiles` (and drops the `profiles` line when nothing else is listed). Warns when the app depends on another disabled app.
 
 ```bash
 dc enable plex
+dc enable media worker
 ```
 
 ### disable
@@ -301,7 +304,27 @@ Rename the enabled compose file to the disabled name. If the service is running,
 
 ```bash
 dc disable plex
+dc disable media worker
 ```
+
+With an app name, turns off one app in a compose file that has several, by adding the Compose profile `disabled` to it. A plain `dc up media` skips it and starts the rest:
+
+```yaml
+  worker:
+    image: busybox
+    profiles: [disabled]
+```
+
+- The app must be a key under `services:`; otherwise lists the apps it found.
+- Already-listed profiles stay (`[debug]` becomes `[debug, disabled]`), and the line’s layout, comments, and CRLF endings are kept.
+- If another app points at it (`depends_on`, `links`, `volumes_from`, `network_mode: service:…`), warns that `dc up` fails until that changes, and asks before going on.
+- If it is the last app still on, asks to disable the whole service instead.
+- If it has a container, asks to stop and remove it; answering no leaves it enabled.
+- The edited file must pass `docker compose config` (all profiles on) when the original did; otherwise the file is left unchanged.
+- Warns when `COMPOSE_PROFILES` (shell or env files) turns on `disabled` or `*`, since Compose would still start it.
+- Works on a disabled service’s file too. Archived services must be unarchived first.
+
+Naming a disabled app on the command line (`dc up media worker`) makes Compose start it anyway, so `up`, `start`, and `restart` ask to enable it first. `dc list` shows disabled apps after the status (`· off: worker`).
 
 ### archive
 
