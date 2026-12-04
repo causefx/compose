@@ -577,13 +577,17 @@ Manage user crontab entries for this helper. Lines are tagged `# compose-schedul
 ```bash
 dc schedule
 dc schedule logs
+dc schedule logs images
+dc schedule logs images 30
+dc schedule logs images --all
 dc schedule add images --pull 0 4 '*' '*' '*'
 dc schedule add update 0 5 '*' '*' 0
 dc schedule remove images
 ```
 
 - **list** (default) — show managed jobs and cron times; one footer line points at the log directory and `dc schedule logs`
-- **logs** — table of action, when, and log basename; full directories listed under the table (counts when a job logs outside the default `.logs/`)
+- **logs** — table of action, when, last run (✔ ok, ✘ failed, ? unfinished), and log basename; full directories listed under the table (counts when a job logs outside the default `.logs/`)
+- **logs ACTION [N|--all]** — that job's last N runs (default 10) under one heading per day (`Today`, `Yesterday`, then the date), each with its start time, result, and how long it took. `--all` shows every run, plus output from before run times were logged.
 - **add ACTION [options] m h dom mon dow** — options from that action (for example `images --pull`, `clean --yes`, `update --check`, `host list`), then five cron fields; asks before writing
 - **remove ACTION** — asks before deleting; also removes jobs for actions that no longer exist
 
@@ -592,6 +596,8 @@ Allowed actions: `up`, `list`, `ps`, `issue`, `images`, `ports`, `nextport`, `df
 Jobs from older versions that use `pull`, `hosts`, or `version` are marked on `dc schedule`, which offers to rewrite them as `images --pull`, `host list`, and `update --check` (keeping the time, env file, and paths).
 
 Cron runs with `COMPOSE_NONINTERACTIVE=1`. Logs go to `.logs/schedule-ACTION.log` next to the script. Jobs added before 2.2.1 log to `logs/`; `dc schedule` offers to point them at `.logs/` and moves their log files. Requires `crontab` on the host.
+
+Each run in a log starts with a `▶` line (date, weekday, time, and action) and ends with a `■` line: `ok`, `exit N`, or `N errors` when the run printed ✘ lines but still exited 0, then how long it took. The first run of a new day also writes a `══ date ══` line, so the log reads by day in `less -R` or `tail -f` too. Any run with `COMPOSE_NONINTERACTIVE=1` and output that is not a terminal is stamped this way. Existing jobs pick it up without changes. Output written before 2.4.0 has no run times.
 
 ### docs
 

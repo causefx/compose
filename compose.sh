@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.3.0
-### ChangeNotes: enable and disable can turn one app in a service on or off.
+VERSION=v2.4.0
+### ChangeNotes: schedule logs stamp each run and mark each new day; dc schedule logs ACTION shows runs by day.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -58,6 +58,8 @@ Say() {
         baderr) color="$c_red"; mark="✘"; stream=2 ;;
         info) color="$c_teal"; mark="·" ;;
     esac
+    # Many failures print ✘ and return 0; a scheduled run's ■ line counts them.
+    [[ "$kind" == bad* ]] && RUN_ERRORS=$((${RUN_ERRORS:-0} + 1))
     printf "  %b%s%b  %s\n" "$color" "$mark" "$c_reset" "$*" >&"$stream"
 }
 
@@ -576,6 +578,8 @@ RelaunchUpdated() {
     i=$((i + 1))
   done
   args+=("--" "--check")
+  # A scheduled run keeps one ▶ … ■ block across the relaunch.
+  [[ -n "${RUN_START:-}" ]] && export COMPOSE_RUN_START="$RUN_START"
   exec "$SCRIPT_PATH" "${args[@]}"
   exit 1
 }
@@ -6118,6 +6122,81 @@ ScheduleLogFile() {
     printf '%s/schedule-%s.log' "$(ScheduleLogDir)" "$1"
 }
 
+# Scheduled runs append to one log per action, so each run is stamped:
+#   ══ 2026-12-03 Thu ═══…            before the first run of a new day
+#   ▶ 2026-12-03 Thu 04:00:01 · images --pull
+#   …output…
+#   ■ ok · 42s                        or ■ exit 1 · 3s, ■ 2 errors · 3s
+# dc schedule logs reads these lines to split runs by day.
+SCHED_RULE_W=56
+
+# Prints $2 copies of $1.
+Rule() {
+    local bar
+    printf -v bar '%*s' "$2" ''
+    printf '%s' "${bar// /$1}"
+}
+
+# Prints seconds as 42s, 3m 12s, or 1h 4m.
+RunDuration() {
+    local s="$1"
+    (( s < 0 )) && s=0
+    if (( s < 60 )); then
+        printf '%ds' "$s"
+    elif (( s < 3600 )); then
+        printf '%dm %ds' $((s / 60)) $((s % 60))
+    else
+        printf '%dh %dm' $((s / 3600)) $((s % 3600 / 60))
+    fi
+}
+
+# Runs before anything prints. Stamps the run when COMPOSE_NONINTERACTIVE=1 (cron)
+# and stdout is not a terminal, and ends it with ScheduleRunEnd on exit.
+ScheduleRunStart() {
+    local now day stamp label out mtime mday=""
+    [[ "${COMPOSE_NONINTERACTIVE:-0}" == 1 && ! -t 1 ]] || return 0
+    [[ "${action,,}" == "receive" ]] && return 0
+    printf -v now '%(%s)T' -1
+    if [[ "${COMPOSE_RUN_START:-}" =~ ^[0-9]+$ ]]; then
+        # update relaunched itself: the first process wrote the ▶ line.
+        RUN_START="$COMPOSE_RUN_START"
+        unset COMPOSE_RUN_START
+    else
+        RUN_START="$now"
+        label="${action,,}"
+        [[ -n "${folder:-}" ]] && label+=" $folder"
+        [[ ${#EXTRA_ARGS[@]} -gt 0 ]] && label+=" ${EXTRA_ARGS[*]}"
+        printf -v day '%(%Y-%m-%d %a)T' "$now"
+        printf -v stamp '%(%Y-%m-%d %a %H:%M:%S)T' "$now"
+        # The log's last write tells whether this is the day's first run.
+        if out="$(readlink "/proc/$$/fd/1" 2>/dev/null)" && [[ -f "$out" ]]; then
+            mtime="$(stat -c %Y "$out" 2>/dev/null)" || mtime=""
+            [[ "$mtime" =~ ^[0-9]+$ ]] && printf -v mday '%(%Y-%m-%d %a)T' "$mtime"
+            if [[ ! -s "$out" || ( -n "$mday" && "$mday" != "$day" ) ]]; then
+                printf "\n%b══ %s %s%b\n" "$c_bold" "$day" "$(Rule ═ $((SCHED_RULE_W - ${#day} - 4)))" "$c_reset"
+            fi
+        fi
+        printf "\n%b▶ %s · %s%b\n" "${c_bold}${c_teal}" "$stamp" "$label" "$c_reset"
+    fi
+    trap 'ScheduleRunEnd "$?"' EXIT
+}
+
+# Readers treat a ■ line starting with "ok" as ✔ and anything else as ✘.
+ScheduleRunEnd() {
+    local code="$1" errors="${RUN_ERRORS:-0}" now took
+    printf -v now '%(%s)T' -1
+    took="$(RunDuration $((now - RUN_START)))"
+    if [[ "$code" != 0 ]]; then
+        printf "%b■ exit %s · %s%b\n" "$c_red" "$code" "$took" "$c_reset"
+    elif (( errors == 1 )); then
+        printf "%b■ 1 error · %s%b\n" "$c_red" "$took" "$c_reset"
+    elif (( errors > 1 )); then
+        printf "%b■ %d errors · %s%b\n" "$c_red" "$errors" "$took" "$c_reset"
+    else
+        printf "%b■ ok · %s%b\n" "$c_green" "$took" "$c_reset"
+    fi
+}
+
 # Prints the log path a crontab line appends to (">>'path'"). Exit 1 if none.
 ScheduleLineLog() {
     local log="$1"
@@ -6370,10 +6449,57 @@ ScheduleList() {
     Say ok "$count scheduled action(s)."
 }
 
-ScheduleLogs() {
+# Sets SCHED_TODAY and SCHED_YESTERDAY (YYYY-MM-DD). Yesterday is taken from
+# noon before today's midnight, so a 23- or 25-hour day does not skip it.
+ScheduleDays() {
+    local now h m s
+    printf -v now '%(%s)T' -1
+    printf -v SCHED_TODAY '%(%Y-%m-%d)T' "$now"
+    printf -v h '%(%H)T' "$now"
+    printf -v m '%(%M)T' "$now"
+    printf -v s '%(%S)T' "$now"
+    printf -v SCHED_YESTERDAY '%(%Y-%m-%d)T' $((now - 10#$h * 3600 - 10#$m * 60 - 10#$s - 43200))
+}
+
+# Sets LAST_MARK (colored) and LAST_TEXT for the newest ▶ run in log $1.
+ScheduleLastRun() {
+    local log="$1" out d wd t foot
+    LAST_MARK="${c_dim}·${c_reset}" LAST_TEXT="never"
+    [[ -s "$log" ]] || return 0
+    out="$(awk -v esc='\033' '
+        { p = $0; gsub(esc "\\[[0-9;]*m", "", p) }
+        p ~ /^▶ [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] / {
+            split(p, f, " "); d = f[2]; wd = f[3]; t = substr(f[4], 1, 5); foot = ""; n++; next
+        }
+        p ~ /^■ / && n { foot = p; sub(/^■ /, "", foot); next }
+        !n && p ~ /[^ \t]/ { old = 1 }
+        END { if (n) print d "|" wd "|" t "|" foot; else if (old) print "old" }
+    ' "$log")"
+    if [[ "$out" == old ]]; then
+        LAST_TEXT="no run times yet"
+        return 0
+    fi
+    [[ -n "$out" ]] || return 0
+    IFS='|' read -r d wd t foot <<< "$out"
+    if [[ "$d" == "$SCHED_TODAY" ]]; then
+        LAST_TEXT="today $t"
+    elif [[ "$d" == "$SCHED_YESTERDAY" ]]; then
+        LAST_TEXT="yesterday $t"
+    else
+        LAST_TEXT="$wd $d $t"
+    fi
+    case "$foot" in
+        ok*) LAST_MARK="${c_green}✔${c_reset}" ;;
+        "") LAST_MARK="${c_yellow}?${c_reset}" ;;
+        *) LAST_MARK="${c_red}✘${c_reset}" ;;
+    esac
+}
+
+# Table of scheduled jobs: action, when, last run, and log file.
+ScheduleLogsTable() {
     local line expr count=0 label log base dir default_dir i
-    local label_w=16 when_w=11 log_w=3
-    local -a labels=() whens=() bases=()
+    local label_w=16 when_w=11 last_w=8 log_w=3
+    local -a labels=() whens=() marks=() lasts=() bases=() actions=()
     local -A dir_count=()
     local -a dir_order=()
 
@@ -6383,6 +6509,7 @@ ScheduleLogs() {
         Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
         return 0
     fi
+    ScheduleDays
     default_dir="$(ScheduleLogDir)"
     for line in "${SCHED_LINES[@]}"; do
         ScheduleParseLine "$line" || continue
@@ -6394,8 +6521,12 @@ ScheduleLogs() {
         base="${log##*/}"
         dir="${log%/*}"
         [[ -n "$dir" && "$dir" != "$log" ]] || dir="$default_dir"
+        ScheduleLastRun "$log"
+        actions+=("$SCHED_ACTION")
         labels+=("$label")
         whens+=("$expr")
+        marks+=("$LAST_MARK")
+        lasts+=("$LAST_TEXT")
         bases+=("$base")
         if [[ -z "${dir_count[$dir]+x}" ]]; then
             dir_order+=("$dir")
@@ -6405,17 +6536,21 @@ ScheduleLogs() {
         fi
         (( ${#label} > label_w )) && label_w=${#label}
         (( ${#expr} > when_w )) && when_w=${#expr}
+        (( ${#LAST_TEXT} > last_w )) && last_w=${#LAST_TEXT}
         (( ${#base} > log_w )) && log_w=${#base}
         count=$((count + 1))
     done
-    printf "  %b%-*s  %-*s  %-*s%b\n" "$c_dim" "$label_w" "action" "$when_w" "when" "$log_w" "log" "$c_reset"
+    printf "  %b%-*s  %-*s  %-*s  %s%b\n" "$c_dim" "$label_w" "action" "$when_w" "when" \
+        "$((last_w + 2))" "last run" "log" "$c_reset"
     for ((i = 0; i < count; i++)); do
-        printf "  %b%-*s%b  %-*s  %s\n" \
+        printf "  %b%-*s%b  %-*s  %b %-*s  %b%s%b\n" \
             "$c_teal" "$label_w" "${labels[$i]}" "$c_reset" \
             "$when_w" "${whens[$i]}" \
-            "${bases[$i]}"
+            "${marks[$i]}" "$last_w" "${lasts[$i]}" \
+            "$c_dim" "${bases[$i]}" "$c_reset"
     done
     printf "\n"
+    Say info "dc schedule logs ${actions[0]} shows its runs by day"
     for dir in "${dir_order[@]}"; do
         if [[ "$dir" == "$default_dir" ]]; then
             Say info "$dir"
@@ -6424,6 +6559,175 @@ ScheduleLogs() {
         fi
     done
     Say ok "$count scheduled action(s)."
+}
+
+# ScheduleLogView <log> <runs to show, 0 = all> <action>
+# Prints runs under a heading per day, each with its time and result.
+# Output from before run times were logged is shown under its own heading.
+ScheduleLogView() {
+    local log="$1" want="$2" act="$3"
+    ScheduleDays
+    awk -v want="$want" -v act="$act" -v tail_n=40 \
+        -v today="$SCHED_TODAY" -v yesterday="$SCHED_YESTERDAY" \
+        -v esc='\033' -v dim="$c_dim" -v bold="$c_bold" -v teal="$c_teal" \
+        -v green="$c_green" -v red="$c_red" -v yellow="$c_yellow" -v reset="$c_reset" '
+        function plain(s) { gsub(esc "\\[[0-9;]*m", "", s); return s }
+        function blank(s) { return s !~ /[^ \t\r]/ }
+        function rule(n,   r) { r = ""; while (n-- > 0) r = r "─"; return r }
+        function heading(rel, txt,   n) {
+            n = 40 - length(txt) - (rel != "" ? length(rel) + 3 : 0)
+            if (n < 4) n = 4
+            print ""
+            if (rel != "")
+                print "  " dim "── " reset bold teal rel reset dim " · " reset bold txt reset " " dim rule(n) reset
+            else
+                print "  " dim "── " reset bold txt reset " " dim rule(n) reset
+        }
+        function result(s,   d) {
+            if (s ~ /^ok/) {
+                d = s; sub(/^ok · /, "", d)
+                return green "✔" reset " " d
+            }
+            if (s == "") return yellow "?" reset " unfinished"
+            return red "✘" reset " " s
+        }
+        function body(   line) {
+            if (blank(p)) { if (!lead) pend = 1; return }
+            # The action banner repeats the ▶ line, so drop it.
+            if (lead && p ~ /^ [^ ]/ && p ~ /━━━━━━━━$/) { lead = 0; return }
+            lead = 0
+            if (pend) { print "  " dim "│" reset; pend = 0 }
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^  /, "", line)
+            print "  " dim "│" reset "  " line
+        }
+        NR == FNR {
+            p = plain($0)
+            if (p ~ HDR) { runs++; next }
+            if (runs && p ~ /^■ /) { ft = p; sub(/^■ /, "", ft); foot[runs] = ft; next }
+            if (!runs && !blank(p) && p !~ DAY) old++
+            next
+        }
+        FNR == 1 {
+            first = (want > 0) ? runs - want + 1 : 1
+            if (first < 1) first = 1
+            showold = old && (want == 0 || runs == 0)
+            oldfrom = (want == 0) ? 1 : old - tail_n + 1
+        }
+        {
+            p = plain($0)
+            if (p ~ HDR) {
+                r++
+                show = (r >= first)
+                if (!show) next
+                split(p, f, " ")
+                if (f[2] != lastday) {
+                    lastday = f[2]
+                    heading(f[2] == today ? "Today" : (f[2] == yesterday ? "Yesterday" : ""), f[3] " " f[2])
+                } else {
+                    print ""
+                }
+                print "  " bold substr(f[4], 1, 5) reset "  " result(foot[r])
+                lead = 1; pend = 0
+                next
+            }
+            if (p ~ DAY) next
+            if (r == 0) {
+                if (!showold) next
+                if (!blank(p)) oi++
+                if (oi < oldfrom || oi == 0) next
+                if (!oldhead) {
+                    oldhead = 1
+                    print ""
+                    print "  " dim "── earlier, no run times " rule(16) reset
+                    lead = 0; pend = 0
+                }
+                body()
+                next
+            }
+            if (!show || p ~ /^■ /) next
+            body()
+        }
+        END {
+            if (!runs && !old) {
+                print "  " teal "·" reset "  Nothing logged yet."
+                exit
+            }
+            print ""
+            if (want && runs > want)
+                print "  " teal "·" reset "  last " want " of " runs " runs · dc schedule logs " act " --all"
+            else if (want && runs && old)
+                print "  " teal "·" reset "  older output has no run times · dc schedule logs " act " --all"
+            else if (want && !runs && old > tail_n)
+                print "  " teal "·" reset "  last " tail_n " lines, no run times yet · dc schedule logs " act " --all"
+        }
+    ' HDR='^▶ [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ' DAY='^══ [0-9][0-9][0-9][0-9]-' "$log" "$log"
+}
+
+# ScheduleLogsShow <action> [N|--all]: the last N runs (default 10) of one job.
+ScheduleLogsShow() {
+    local action="${1,,}" arg want=10 line log="" label="" expr=""
+    shift
+    for arg in "$@"; do
+        if [[ "$arg" == --all ]]; then
+            want=0
+        elif [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg > 0 )); then
+            want=$((10#$arg))
+        else
+            Say bad "Logs takes a number of runs or --all."
+            Say info "dc schedule logs $action 30"
+            Say info "dc schedule logs $action --all"
+            exit 1
+        fi
+    done
+    if [[ ! "$action" =~ ^[a-z0-9-]+$ ]]; then
+        Say bad "Logs needs a scheduled action name."
+        Say info "dc schedule logs images"
+        exit 1
+    fi
+    ScheduleLoadLines
+    for line in "${SCHED_LINES[@]}"; do
+        ScheduleParseLine "$line" || continue
+        [[ "$SCHED_ACTION" == "$action" ]] || continue
+        label="$SCHED_ACTION"
+        [[ -n "$SCHED_OPTS" ]] && label+=" $SCHED_OPTS"
+        expr="${line%% cd *}"
+        expr="${expr%"${expr##*[![:space:]]}"}"
+        log="$(ScheduleJobLog "$line" "$SCHED_ACTION")"
+        break
+    done
+    if [[ -z "$log" ]]; then
+        log="$(ScheduleLogFile "$action")"
+        if [[ ! -f "$log" ]]; then
+            Say bad "No schedule for $action."
+            Say info "dc schedule logs"
+            exit 1
+        fi
+        label="$action"
+        Say warn "$action is not scheduled. Showing its old log."
+    fi
+    if [[ -n "$expr" ]]; then
+        printf "  %b%s%b  %b%s%b\n" "$c_teal" "$label" "$c_reset" "$c_dim" "$expr" "$c_reset"
+    else
+        printf "  %b%s%b\n" "$c_teal" "$label" "$c_reset"
+    fi
+    if [[ ! -s "$log" ]]; then
+        Say info "Nothing logged yet."
+        Say info "$log"
+        return 0
+    fi
+    ScheduleLogView "$log" "$want" "$action"
+    Say info "$log"
+}
+
+# dc schedule logs [action [N|--all]]
+ScheduleLogs() {
+    if [[ $# -eq 0 ]]; then
+        ScheduleLogsTable
+    else
+        ScheduleLogsShow "$@"
+    fi
 }
 
 # ScheduleAdd <action> [options...] <m> <h> <dom> <mon> <dow>
@@ -6556,7 +6860,7 @@ Schedule() {
             ScheduleList
             ;;
         logs|log)
-            ScheduleLogs
+            ScheduleLogs "${EXTRA_ARGS[@]:1}"
             ;;
         add)
             ScheduleAdd "${EXTRA_ARGS[@]:1}"
@@ -6573,6 +6877,7 @@ Schedule() {
             Say bad "Use list, logs, add, or remove."
             Say info "dc schedule"
             Say info "dc schedule logs"
+            Say info "dc schedule logs images"
             Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
             Say info "dc schedule remove images"
             exit 1
@@ -6706,6 +7011,7 @@ PrintBashrc() {
 }
 
 # Do the Things
+ScheduleRunStart
 action_lc="${action:-}"
 action_lc="${action_lc,,}"
 # setup runs before .env exists on a new install. bashrc is its old name.

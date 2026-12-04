@@ -190,8 +190,10 @@ _dc_completions() {
     elif [[ "$COMP_CWORD" -eq 3 && "${COMP_WORDS[1]}" == "move" ]]; then
         opts_hosts="$(_dc_compose_hosts)"
         COMPREPLY=( $(compgen -W "$opts_hosts" -- "$cur") )
-    elif [[ "$COMP_CWORD" -eq 3 && "${COMP_WORDS[1]}" == "schedule" && ( "${COMP_WORDS[2]}" == "add" || "${COMP_WORDS[2]}" == "remove" ) ]]; then
+    elif [[ "$COMP_CWORD" -eq 3 && "${COMP_WORDS[1]}" == "schedule" && ( "${COMP_WORDS[2]}" == "add" || "${COMP_WORDS[2]}" == "remove" || "${COMP_WORDS[2]}" == "logs" ) ]]; then
         COMPREPLY=( $(compgen -W "$(_dc_actions_flag j)" -- "$cur") )
+    elif [[ "$COMP_CWORD" -eq 4 && "${COMP_WORDS[1]}" == "schedule" && "${COMP_WORDS[2]}" == "logs" ]]; then
+        COMPREPLY=( $(compgen -W "--all" -- "$cur") )
     elif [[ "$COMP_CWORD" -eq 3 && "$flags" == *s* && -n "$opts" ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
     elif [[ "$COMP_CWORD" -eq 4 && "${COMP_WORDS[1]}" == "schedule" && "${COMP_WORDS[2]}" == "add" ]]; then
