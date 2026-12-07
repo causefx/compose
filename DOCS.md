@@ -359,6 +359,34 @@ dc create
 dc create myapp
 ```
 
+### import
+
+Turn a pasted `docker run` command or compose file into a new service folder, in the same layout `create` and `add` use. Writes a **disabled** compose file and the folder's own `.env` with its keys.
+
+```bash
+dc import sonarr
+dc import sonarr < run.txt
+dc import
+```
+
+After the prompt, paste. A `docker run` command ends by itself at its first line without a trailing `\`. A compose file ends with Ctrl-D or a line with only a `.`. Press Enter on the first line to paste in the editor instead (no terminal line-length limit, and you can fix the paste before it is read). Piped input skips the prompt. With no service name, asks for one after the paste; Enter takes the suggestion (`--name`, the image name, or the only app's key).
+
+What it changes:
+
+| Part | Result |
+|------|--------|
+| Names | `name`, `container_name`, and `hostname` come from the folder. With several apps, each is `{folder}-{app}` with hostname `{app}`, like `add`. |
+| Ports | Every published port gets the next free host port (same rules as `nextport`) and a key: `FOLDER_PORT_<container port>`, plus `_UDP` for udp. With several apps the prefix is `FOLDER_APP_`. `127.0.0.1:` stays. Ranges, IPv6, and ports on host networking are kept as is. |
+| Volumes | Bind mounts move under `${APPS}/<folder>/<container dir name>` (`${APPS}/<folder>/<app>/…` with several apps), with `# was <old path>` on the line. `/etc/localtime` becomes `${TIME}`; a read-only docker socket becomes `${DOCKER_SOCK}`. Named volumes and system paths (`/dev`, `/sys`, `/proc`, `/run`, `/etc`, `/usr`, …) are kept. |
+| Environment | `PUID`, `PGID`, and `TZ` become `${PUID}`, `${PGID}`, `${TZ}`. Every other value moves to the service `.env` as `FOLDER_<KEY>`, and the compose file uses `${FOLDER_<KEY>}`. Values that use other variables, empty values, and pass-through names stay in the compose file. |
+| House lines | Adds `restart: unless-stopped`, `network_mode: bridge` (one app, no networks set), `TZ`, `${TIME}`, and the logging block when missing. |
+
+Keys that already exist in an env file get `_2`, `_3`, … instead of being reused. Keys and port numbers go in `APPS/<folder>/.env`, the service env file `dc` loads after the project `.env`; the project `.env` is never changed.
+
+`docker run` flags become their compose keys (`-p`, `-v`, `--mount`, `-e`, `--env-file`, `--restart`, `--network`, `--device`, `--cap-add`, `--gpus`, `--ulimit`, `--health-*`, `-u`, `-w`, `--entrypoint`, and more); words after the image become `command`. linuxserver.io `` `#optional` `` markers are ignored. A flag it does not know stays as a `# unhandled docker run flag:` comment, and `--log-driver` / `--log-opt` give way to the logging block. Text after an unquoted `;`, `&&`, or `|` is ignored. Nothing in the paste is ever run.
+
+Before asking, shows the compose file, the new keys, and every port and path change, then runs `docker compose config -q` on the result when Docker is available. An `env_file` that is not in the new folder yet is a warning; other errors ask whether to write it anyway. Then `dc edit` and `dc up`.
+
 ### add
 
 Append another app (Compose service) to an existing service folder’s compose file. Does not create a new `APPS/` folder.
