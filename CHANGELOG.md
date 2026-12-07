@@ -1,5 +1,6 @@
 # Changelog
 
+### 2.5.0 import turns a pasted docker run command or compose file into a new service, with next free ports and keys in the service .env
 ### 2.4.0 schedule logs stamp each run and mark each new day; dc schedule logs ACTION shows runs by day
 ### 2.3.0 enable and disable take an app name to turn one app in a service on or off
 ### 2.2.4 schedule list hides log paths; dc schedule logs shows them

@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.4.0
-### ChangeNotes: schedule logs stamp each run and mark each new day; dc schedule logs ACTION shows runs by day.
+VERSION=v2.5.0
+### ChangeNotes: import turns a pasted docker run command or compose file into a new service, with next free ports and keys in the service .env.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -155,6 +155,7 @@ disable|sd|Toggle|disable||Disable service(s), or one app: disable <service> <ap
 archive|sd|Archive|||Archive service(s); refuses up, can disable when down
 unarchive|sd|Unarchive|||Restore archived service(s)
 create|s|Create|||Create service
+import|s|Import|||Turn a pasted docker run command or compose file into a service
 add|sd|Add|||Add an app to a service compose file
 remove|sd|Remove|||Remove service
 rename|sd|Rename|||Rename a service folder and env keys
@@ -4841,6 +4842,1407 @@ Add() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# import: a pasted docker run command or compose file becomes a new service.
+#
+# Both kinds end up as compose text. A docker run command is first turned into
+# a plain one-app compose file (ImportRunCompose). ImportRewrite then puts any
+# compose file into the house layout: names from the folder, bind mounts under
+# ${APPS}, every published port and env value moved into the new folder's own .env as
+# FOLDER_ keys, next free ports, and the stub's restart/TZ/TIME/logging lines.
+# ---------------------------------------------------------------------------
+
+IMPORT_EDITOR_HEADER='# Paste a docker run command or a compose file below this line, then save and quit.'
+IMPORT_TMP=""
+IMPORT_TEXT=""
+IMPORT_TRAILING=""
+IMPORT_TOKENS=()
+IMPORT_OUT=()
+IMPORT_LOG=()
+IMPORT_ENV_ORDER=()
+IMPORT_APPS=()
+IMPORT_FLOOR=5000
+declare -A IMPORT_ENV_VAL=() IMPORT_KNOWN=() IMPORT_TAKEN=() IMPORT_DIRS=() IMPORT_USED=() IMPORT_HOSTNET=()
+
+# True when a line starts a docker run command (an optional "$ " prompt and
+# sudo are allowed in front).
+ImportIsRun() {
+    local re='^[[:space:]]*(\$[[:space:]]+)?(sudo[[:space:]]+)?docker[[:space:]]+(container[[:space:]]+)?run([[:space:]]|$)'
+    [[ "$1" =~ $re ]]
+}
+
+# First line of $1 that is not blank or a comment.
+ImportFirstLine() {
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "${line//[[:space:]]/}" || "$line" =~ ^[[:space:]]*# ]] && continue
+        printf '%s' "$line"
+        return 0
+    done <<<"$1"
+}
+
+ImportReadEditor() {
+    local tmp="$IMPORT_TMP/paste.txt"
+    printf '%s\n\n' "$IMPORT_EDITOR_HEADER" >"$tmp" || exit 1
+    OpenEditor "$tmp"
+    IMPORT_TEXT="$(grep -vxF -- "$IMPORT_EDITOR_HEADER" "$tmp" || true)"
+}
+
+# Fills IMPORT_TEXT. Piped stdin is read whole. On a terminal, a docker run
+# paste ends at its first line without a trailing backslash, and a compose
+# paste ends at Ctrl-D or a line with only a dot. Enter on the first line opens
+# the editor instead, which has no terminal line-length limit.
+ImportRead() {
+    IMPORT_TEXT=""
+    if [[ ! -t 0 ]]; then
+        IMPORT_TEXT="$(cat)"
+        [[ -n "${IMPORT_TEXT//[[:space:]]/}" ]] && return 0
+        IMPORT_TEXT=""
+    fi
+    [[ "${COMPOSE_NONINTERACTIVE:-0}" == 1 ]] && return 0
+    if { : </dev/tty; } 2>/dev/null; then
+        exec 3</dev/tty
+    elif [[ -t 0 ]]; then
+        exec 3<&0
+    else
+        return 0
+    fi
+    Say info "Paste a docker run command or a compose file."
+    Say info "docker run ends by itself. End a compose file with Ctrl-D or a line with only a dot."
+    Say info "Press Enter first to paste in the editor instead."
+    printf '\n' >&2
+    ImportReadPaste
+    exec 3<&-
+}
+
+# Reads the paste from fd 3 (the terminal) into IMPORT_TEXT. One open fd for
+# the whole paste, so lines are read in order.
+ImportReadPaste() {
+    local line mode="" trimmed
+    while true; do
+        # Ctrl-D ends the paste; keep a last line typed without Enter.
+        if ! IFS= read -r -u 3 line; then
+            [[ -n "$line" ]] && IMPORT_TEXT+="${line%$'\r'}"$'\n'
+            break
+        fi
+        line="${line%$'\r'}"
+        if [[ -z "$mode" ]]; then
+            if [[ -z "${line//[[:space:]]/}" ]]; then
+                if [[ -z "$IMPORT_TEXT" ]]; then
+                    ImportReadEditor
+                    return 0
+                fi
+                continue
+            fi
+            if [[ ! "$line" =~ ^[[:space:]]*# ]]; then
+                if ImportIsRun "$line"; then
+                    mode="run"
+                else
+                    mode="compose"
+                fi
+            fi
+        fi
+        if [[ "$mode" == "compose" && "$line" == "." ]]; then
+            break
+        fi
+        IMPORT_TEXT+="$line"$'\n'
+        if [[ "$mode" == "run" ]]; then
+            trimmed="${line%"${line##*[![:space:]]}"}"
+            [[ "$trimmed" == *\\ ]] || break
+        fi
+    done
+    # Drop anything left over from the paste so the next question does not
+    # read it as an answer.
+    while IFS= read -r -t 0.3 -u 3 line; do :; done 2>/dev/null
+    printf '\n' >&2
+}
+
+# Splits $1 into IMPORT_TOKENS the way a shell would, without running it.
+# Quotes group words, backslash-newline joins lines, # at a word start begins
+# a comment, and an unquoted ; & or | ends the command (the rest goes in
+# IMPORT_TRAILING). A literal $ (single quotes or \$) becomes $$ so Compose
+# keeps it literal; $VAR stays a variable. Return 1 on an unclosed quote.
+ImportSkipBackticks() {
+    # Called from ImportTokenize: reads and moves its s, i, and n. A `...`
+    # substitution adds nothing; one that is not just a comment is noted.
+    local j body
+    for ((j = i + 1; j < n; j++)); do
+        [[ "${s:j:1}" == '`' ]] && break
+    done
+    body="${s:i+1:j-i-1}"
+    body="${body#"${body%%[![:space:]]*}"}"
+    if [[ -n "$body" && "$body" != \#* ]]; then
+        IMPORT_LOG+=("warn"$'\t'"Dropped a command substitution: \`$body\`")
+    fi
+    i=$j
+}
+
+ImportTokenize() {
+    local LC_ALL=C
+    local s="" line i n c nc q="" word="" have=0
+    IMPORT_TOKENS=()
+    IMPORT_TRAILING=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line%"${line##*[![:space:]]}"}"
+        s+="$line"$'\n'
+    done <<<"$1"
+    n=${#s}
+    for ((i = 0; i < n; i++)); do
+        c="${s:i:1}"
+        if [[ "$q" == "'" ]]; then
+            case "$c" in
+                "'") q="" ;;
+                '$') word+='$$' ;;
+                *) word+="$c" ;;
+            esac
+            continue
+        fi
+        if [[ "$q" == '"' ]]; then
+            case "$c" in
+                '"') q="" ;;
+                '\')
+                    nc="${s:i+1:1}"
+                    case "$nc" in
+                        '$') word+='$$'; i=$((i + 1)) ;;
+                        '"'|'\'|'`') word+="$nc"; i=$((i + 1)) ;;
+                        $'\n') i=$((i + 1)) ;;
+                        *) word+='\' ;;
+                    esac
+                    ;;
+                '`') ImportSkipBackticks ;;
+                *) word+="$c" ;;
+            esac
+            continue
+        fi
+        case "$c" in
+            "'"|'"')
+                q="$c"
+                have=1
+                ;;
+            '`')
+                # linuxserver.io docs mark lines with `#optional`: a command
+                # substitution that holds only a comment, so it adds nothing.
+                ImportSkipBackticks
+                ;;
+            '\')
+                i=$((i + 1))
+                nc="${s:i:1}"
+                [[ "$nc" == $'\n' ]] && continue
+                [[ "$nc" == '$' ]] && nc='$$'
+                word+="$nc"
+                have=1
+                ;;
+            ' '|$'\t'|$'\n')
+                if [[ "$have" -eq 1 ]]; then
+                    IMPORT_TOKENS+=("$word")
+                    word=""
+                    have=0
+                fi
+                ;;
+            '#')
+                if [[ "$have" -eq 1 ]]; then
+                    word+="$c"
+                else
+                    while (( i + 1 < n )) && [[ "${s:i+1:1}" != $'\n' ]]; do
+                        i=$((i + 1))
+                    done
+                fi
+                ;;
+            ';'|'&'|'|')
+                IMPORT_TRAILING="${s:i}"
+                IMPORT_TRAILING="${IMPORT_TRAILING//$'\n'/ }"
+                IMPORT_TRAILING="${IMPORT_TRAILING%"${IMPORT_TRAILING##*[![:space:]]}"}"
+                break
+                ;;
+            *)
+                word+="$c"
+                have=1
+                ;;
+        esac
+    done
+    [[ -z "$q" ]] || return 1
+    [[ "$have" -eq 1 ]] && IMPORT_TOKENS+=("$word")
+    return 0
+}
+
+# docker run flags that take no value.
+ImportBoolFlag() {
+    case "$1" in
+        -d|-i|-t|-P|-q|--detach|--interactive|--tty|--rm|--privileged|--init|--read-only|--publish-all|--no-healthcheck|--oom-kill-disable|--quiet|--help|--sig-proxy|--disable-content-trust|--use-api-socket)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# A YAML double-quoted scalar.
+ImportQ() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    printf '"%s"' "$v"
+}
+
+# The parsed docker run command.
+RUN_NAME=""
+RUN_IMAGE=""
+RUN_GPUS=""
+RUN_CMD=()
+RUN_LIST=()
+RUN_NETS=()
+RUN_NOTES=()
+declare -A RUN_ONE=() RUN_HC=()
+
+# --mount type=bind,source=/a,target=/b[,readonly] → a short volume entry.
+ImportRunMount() {
+    local spec="$1" part k v type="volume" src="" dst="" ro=""
+    local -a parts=()
+    IFS=',' read -ra parts <<<"$spec"
+    for part in "${parts[@]}"; do
+        k="${part%%=*}"
+        v=""
+        [[ "$part" == *=* ]] && v="${part#*=}"
+        case "$k" in
+            type) type="$v" ;;
+            source|src) src="$v" ;;
+            target|destination|dst) dst="$v" ;;
+            readonly|ro) [[ -z "$v" || "$v" == true || "$v" == 1 ]] && ro=":ro" ;;
+        esac
+    done
+    if [[ -z "$dst" ]]; then
+        RUN_NOTES+=("--mount $spec")
+        return 0
+    fi
+    case "$type" in
+        bind|volume)
+            if [[ -n "$src" ]]; then
+                RUN_LIST+=("volumes"$'\t'"$src:$dst$ro")
+            else
+                RUN_LIST+=("volumes"$'\t'"$dst")
+            fi
+            ;;
+        tmpfs) RUN_LIST+=("tmpfs"$'\t'"$dst") ;;
+        *) RUN_NOTES+=("--mount $spec") ;;
+    esac
+}
+
+ImportRunFlag() {
+    local flag="$1" val="$2"
+    case "$flag" in
+        -d|--detach|-q|--quiet|--help|--rm|--sig-proxy|--disable-content-trust) ;;
+        -i|--interactive) RUN_ONE[stdin_open]=true ;;
+        -t|--tty) RUN_ONE[tty]=true ;;
+        --privileged) RUN_ONE[privileged]=true ;;
+        --init) RUN_ONE[init]=true ;;
+        --read-only) RUN_ONE[read_only]=true ;;
+        --name) RUN_NAME="$val" ;;
+        -p|--publish) RUN_LIST+=("ports"$'\t'"$val") ;;
+        -v|--volume) RUN_LIST+=("volumes"$'\t'"$val") ;;
+        --mount) ImportRunMount "$val" ;;
+        -e|--env) RUN_LIST+=("environment"$'\t'"$val") ;;
+        --env-file) RUN_LIST+=("env_file"$'\t'"$val") ;;
+        --device) RUN_LIST+=("devices"$'\t'"$val") ;;
+        --cap-add) RUN_LIST+=("cap_add"$'\t'"$val") ;;
+        --cap-drop) RUN_LIST+=("cap_drop"$'\t'"$val") ;;
+        -l|--label) RUN_LIST+=("labels"$'\t'"$val") ;;
+        --add-host) RUN_LIST+=("extra_hosts"$'\t'"$val") ;;
+        --dns) RUN_LIST+=("dns"$'\t'"$val") ;;
+        --dns-search) RUN_LIST+=("dns_search"$'\t'"$val") ;;
+        --dns-option|--dns-opt) RUN_LIST+=("dns_opt"$'\t'"$val") ;;
+        --tmpfs) RUN_LIST+=("tmpfs"$'\t'"$val") ;;
+        --security-opt) RUN_LIST+=("security_opt"$'\t'"$val") ;;
+        --sysctl) RUN_LIST+=("sysctls"$'\t'"$val") ;;
+        --group-add) RUN_LIST+=("group_add"$'\t'"$val") ;;
+        --expose) RUN_LIST+=("expose"$'\t'"$val") ;;
+        --ulimit) RUN_LIST+=("ulimits"$'\t'"$val") ;;
+        --network|--net) RUN_NETS+=("$val") ;;
+        --gpus) RUN_GPUS="$val" ;;
+        --restart) RUN_ONE[restart]="$val" ;;
+        -h|--hostname) RUN_ONE[hostname]="$val" ;;
+        -u|--user) RUN_ONE[user]="$val" ;;
+        -w|--workdir) RUN_ONE[working_dir]="$val" ;;
+        --entrypoint) RUN_ONE[entrypoint]="$val" ;;
+        --shm-size) RUN_ONE[shm_size]="$val" ;;
+        --runtime) RUN_ONE[runtime]="$val" ;;
+        --platform) RUN_ONE[platform]="$val" ;;
+        --pull) RUN_ONE[pull_policy]="$val" ;;
+        -m|--memory) RUN_ONE[mem_limit]="$val" ;;
+        --memory-reservation) RUN_ONE[mem_reservation]="$val" ;;
+        --memory-swap) RUN_ONE[memswap_limit]="$val" ;;
+        --cpus) RUN_ONE[cpus]="$val" ;;
+        -c|--cpu-shares) RUN_ONE[cpu_shares]="$val" ;;
+        --cpuset-cpus) RUN_ONE[cpuset]="$val" ;;
+        --pid) RUN_ONE[pid]="$val" ;;
+        --ipc) RUN_ONE[ipc]="$val" ;;
+        --uts) RUN_ONE[uts]="$val" ;;
+        --userns) RUN_ONE[userns_mode]="$val" ;;
+        --cgroupns) RUN_ONE[cgroup]="$val" ;;
+        --cgroup-parent) RUN_ONE[cgroup_parent]="$val" ;;
+        --stop-signal) RUN_ONE[stop_signal]="$val" ;;
+        --stop-timeout) RUN_ONE[stop_grace_period]="${val}s" ;;
+        --mac-address) RUN_ONE[mac_address]="$val" ;;
+        --domainname) RUN_ONE[domainname]="$val" ;;
+        --oom-score-adj) RUN_ONE[oom_score_adj]="$val" ;;
+        --pids-limit) RUN_ONE[pids_limit]="$val" ;;
+        --isolation) RUN_ONE[isolation]="$val" ;;
+        --health-cmd) RUN_HC[test]="$val" ;;
+        --health-interval) RUN_HC[interval]="$val" ;;
+        --health-timeout) RUN_HC[timeout]="$val" ;;
+        --health-retries) RUN_HC[retries]="$val" ;;
+        --health-start-period) RUN_HC[start_period]="$val" ;;
+        --no-healthcheck) RUN_HC[disable]=true ;;
+        --log-driver|--log-opt) IMPORT_LOG+=("warn"$'\t'"Dropped $flag $val; the house logging block is used.") ;;
+        *) RUN_NOTES+=("$flag${val:+ $val}") ;;
+    esac
+}
+
+# IMPORT_TOKENS → RUN_* fields. Return 1 when there is no image.
+ImportParseRun() {
+    local -a t=("${IMPORT_TOKENS[@]}")
+    local i=0 n=${#IMPORT_TOKENS[@]} tok flag val hasval j ch rest
+    RUN_NAME="" RUN_IMAGE="" RUN_GPUS=""
+    RUN_CMD=() RUN_LIST=() RUN_NETS=() RUN_NOTES=()
+    RUN_ONE=() RUN_HC=()
+
+    [[ "${t[i]:-}" == '$$' || "${t[i]:-}" == '$' ]] && i=$((i + 1))
+    [[ "${t[i]:-}" == "sudo" ]] && i=$((i + 1))
+    [[ "${t[i]:-}" == "docker" ]] && i=$((i + 1))
+    [[ "${t[i]:-}" == "container" ]] && i=$((i + 1))
+    [[ "${t[i]:-}" == "run" ]] && i=$((i + 1))
+    while (( i < n )); do
+        tok="${t[i]}"
+        if [[ -n "$RUN_IMAGE" ]]; then
+            RUN_CMD+=("$tok")
+            i=$((i + 1))
+            continue
+        fi
+        if [[ "$tok" == "--" ]]; then
+            i=$((i + 1))
+            RUN_IMAGE="${t[i]:-}"
+            i=$((i + 1))
+            continue
+        fi
+        if [[ "$tok" != -* || "$tok" == "-" ]]; then
+            RUN_IMAGE="$tok"
+            i=$((i + 1))
+            continue
+        fi
+        val=""
+        hasval=0
+        if [[ "$tok" == --*=* ]]; then
+            flag="${tok%%=*}"
+            val="${tok#*=}"
+            hasval=1
+        elif [[ "$tok" == --* ]]; then
+            flag="$tok"
+        else
+            flag="${tok:0:2}"
+            if ImportBoolFlag "$flag"; then
+                # A cluster like -dit or -dp 80:80: bool letters, then maybe
+                # one value flag whose value is the rest or the next word.
+                rest="${tok:1}"
+                for ((j = 0; j < ${#rest}; j++)); do
+                    ch="-${rest:j:1}"
+                    if ImportBoolFlag "$ch"; then
+                        ImportRunFlag "$ch" ""
+                        continue
+                    fi
+                    val="${rest:j+1}"
+                    if [[ -z "$val" ]]; then
+                        i=$((i + 1))
+                        val="${t[i]:-}"
+                    fi
+                    ImportRunFlag "$ch" "$val"
+                    break
+                done
+                i=$((i + 1))
+                continue
+            fi
+            if (( ${#tok} > 2 )); then
+                val="${tok:2}"
+                [[ "$val" == =* ]] && val="${val:1}"
+                hasval=1
+            fi
+        fi
+        if ImportBoolFlag "$flag"; then
+            if [[ "$hasval" -eq 0 || "$val" == true || "$val" == 1 ]]; then
+                ImportRunFlag "$flag" ""
+            fi
+            i=$((i + 1))
+            continue
+        fi
+        if [[ "$hasval" -eq 0 ]]; then
+            i=$((i + 1))
+            if (( i >= n )); then
+                Say bad "$flag needs a value."
+                return 1
+            fi
+            val="${t[i]}"
+        fi
+        ImportRunFlag "$flag" "$val"
+        i=$((i + 1))
+    done
+    if [[ -z "$RUN_IMAGE" ]]; then
+        Say bad "No image found in the docker run command."
+        return 1
+    fi
+    return 0
+}
+
+# Prints the parsed docker run command as a plain one-app compose file.
+ImportRunCompose() {
+    local key line k v seen="" first net soft hard ids id
+    local -a keys=()
+    printf 'services:\n  app:\n'
+    printf '    image: %s\n' "$(ImportQ "$RUN_IMAGE")"
+    if [[ ${#RUN_NETS[@]} -gt 0 ]]; then
+        case "${RUN_NETS[0]}" in
+            host|bridge|none|container:*|service:*)
+                printf '    network_mode: %s\n' "$(ImportQ "${RUN_NETS[0]}")"
+                [[ ${#RUN_NETS[@]} -gt 1 ]] && IMPORT_LOG+=("warn"$'\t'"Only the first --network was kept: ${RUN_NETS[0]}")
+                ;;
+            *)
+                printf '    networks:\n'
+                for net in "${RUN_NETS[@]}"; do
+                    printf '      - %s\n' "$(ImportQ "$net")"
+                done
+                ;;
+        esac
+    fi
+    for k in hostname restart user working_dir entrypoint shm_size runtime platform pull_policy \
+        mem_limit mem_reservation memswap_limit cpus cpu_shares cpuset pid ipc uts userns_mode \
+        cgroup cgroup_parent stop_signal stop_grace_period mac_address domainname oom_score_adj \
+        pids_limit isolation stdin_open tty privileged init read_only; do
+        [[ -n "${RUN_ONE[$k]+x}" ]] || continue
+        v="${RUN_ONE[$k]}"
+        case "$k" in
+            stdin_open|tty|privileged|init|read_only) printf '    %s: true\n' "$k" ;;
+            cpus|cpu_shares|oom_score_adj|pids_limit)
+                if [[ "$v" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+                    printf '    %s: %s\n' "$k" "$v"
+                else
+                    printf '    %s: %s\n' "$k" "$(ImportQ "$v")"
+                fi
+                ;;
+            entrypoint) printf '    entrypoint: [%s]\n' "$(ImportQ "$v")" ;;
+            *) printf '    %s: %s\n' "$k" "$(ImportQ "$v")" ;;
+        esac
+    done
+    # List keys in the order they first appear.
+    for line in "${RUN_LIST[@]}"; do
+        key="${line%%$'\t'*}"
+        [[ " $seen " == *" $key "* ]] && continue
+        seen+=" $key"
+        keys+=("$key")
+    done
+    for key in "${keys[@]}"; do
+        printf '    %s:\n' "$key"
+        for line in "${RUN_LIST[@]}"; do
+            [[ "${line%%$'\t'*}" == "$key" ]] || continue
+            v="${line#*$'\t'}"
+            if [[ "$key" == "ulimits" ]]; then
+                k="${v%%=*}"
+                v="${v#*=}"
+                if [[ "$v" == *:* ]]; then
+                    soft="${v%%:*}"
+                    hard="${v#*:}"
+                    printf '      %s:\n        soft: %s\n        hard: %s\n' "$k" "$soft" "$hard"
+                else
+                    printf '      %s: %s\n' "$k" "$v"
+                fi
+                continue
+            fi
+            printf '      - %s\n' "$(ImportQ "$v")"
+        done
+    done
+    if [[ ${#RUN_HC[@]} -gt 0 ]]; then
+        printf '    healthcheck:\n'
+        [[ -n "${RUN_HC[disable]:-}" ]] && printf '      disable: true\n'
+        [[ -n "${RUN_HC[test]:-}" ]] && printf '      test: ["CMD-SHELL", %s]\n' "$(ImportQ "${RUN_HC[test]}")"
+        for k in interval timeout start_period; do
+            [[ -n "${RUN_HC[$k]:-}" ]] && printf '      %s: %s\n' "$k" "$(ImportQ "${RUN_HC[$k]}")"
+        done
+        [[ -n "${RUN_HC[retries]:-}" ]] && printf '      retries: %s\n' "${RUN_HC[retries]}"
+    fi
+    if [[ -n "$RUN_GPUS" ]]; then
+        v="${RUN_GPUS//\"/}"
+        v="${v//\'/}"
+        printf '    deploy:\n      resources:\n        reservations:\n          devices:\n'
+        printf '            - driver: nvidia\n'
+        if [[ "$v" == all ]]; then
+            printf '              count: all\n'
+        elif [[ "$v" =~ ^[0-9]+$ ]]; then
+            printf '              count: %s\n' "$v"
+        elif [[ "$v" == device=* ]]; then
+            ids=""
+            IFS=',' read -ra keys <<<"${v#device=}"
+            for id in "${keys[@]}"; do
+                ids+="${ids:+, }$(ImportQ "$id")"
+            done
+            printf '              device_ids: [%s]\n' "$ids"
+        else
+            printf '              count: all\n'
+            IMPORT_LOG+=("warn"$'\t'"--gpus $RUN_GPUS was read as all GPUs.")
+        fi
+        printf '              capabilities: [gpu]\n'
+    fi
+    if [[ ${#RUN_CMD[@]} -gt 0 ]]; then
+        first=1
+        printf '    command: ['
+        for v in "${RUN_CMD[@]}"; do
+            [[ "$first" -eq 1 ]] || printf ', '
+            first=0
+            printf '%s' "$(ImportQ "$v")"
+        done
+        printf ']\n'
+    fi
+    for v in "${RUN_NOTES[@]}"; do
+        printf '    # unhandled docker run flag: %s\n' "$v"
+        IMPORT_LOG+=("warn"$'\t'"Not converted, left as a comment: $v")
+    done
+    if [[ ${#RUN_NETS[@]} -gt 0 ]]; then
+        case "${RUN_NETS[0]}" in
+            host|bridge|none|container:*|service:*) ;;
+            *)
+                printf 'networks:\n'
+                for net in "${RUN_NETS[@]}"; do
+                    printf '  %s:\n    external: true\n' "$net"
+                done
+                ;;
+        esac
+    fi
+}
+
+# Env key text: upper case, anything but letters, digits, and _ becomes _.
+ImportEnvName() {
+    local n="${1^^}"
+    n="${n//[^A-Z0-9_]/_}"
+    [[ "$n" =~ ^[0-9] ]] && n="_$n"
+    printf '%s' "$n"
+}
+
+# Sets UKEY to $1, or $1_2, $1_3, ... when an env file or this import already
+# has that key, and claims it.
+ImportUniqueKey() {
+    local base="$1" n=2
+    UKEY="$base"
+    while [[ -n "${IMPORT_KNOWN[$UKEY]+x}" || -n "${IMPORT_TAKEN[$UKEY]+x}" ]]; do
+        UKEY="${base}_$n"
+        n=$((n + 1))
+    done
+    IMPORT_TAKEN["$UKEY"]=1
+}
+
+ImportSetEnv() {
+    IMPORT_ENV_ORDER+=("$1")
+    IMPORT_ENV_VAL["$1"]="$2"
+}
+
+# Strip YAML quotes from a whole scalar. Sets UQ.
+ImportUnquote() {
+    local v="$1" out="" i c
+    if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
+        v="${v:1:${#v}-2}"
+        for ((i = 0; i < ${#v}; i++)); do
+            c="${v:i:1}"
+            if [[ "$c" == '\' ]]; then
+                i=$((i + 1))
+                c="${v:i:1}"
+                case "$c" in
+                    n) c=$'\n' ;;
+                    t) c=$'\t' ;;
+                esac
+            fi
+            out+="$c"
+        done
+        UQ="$out"
+        return 0
+    fi
+    if [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+        v="${v:1:${#v}-2}"
+        UQ="${v//\'\'/\'}"
+        return 0
+    fi
+    UQ="$v"
+}
+
+# A YAML scalar that may be quoted and may have a trailing comment. Sets SC
+# to the value without quotes, and SC_TAIL to the comment text (with its
+# leading space), or empty.
+ImportScalar() {
+    local v="$1" i q
+    v="${v#"${v%%[![:space:]]*}"}"
+    SC_TAIL=""
+    q="${v:0:1}"
+    if [[ "$q" == '"' || "$q" == "'" ]]; then
+        for ((i = 1; i < ${#v}; i++)); do
+            if [[ "$q" == '"' && "${v:i:1}" == '\' ]]; then
+                i=$((i + 1))
+                continue
+            fi
+            if [[ "${v:i:1}" == "$q" ]]; then
+                if [[ "$q" == "'" && "${v:i+1:1}" == "'" ]]; then
+                    i=$((i + 1))
+                    continue
+                fi
+                break
+            fi
+        done
+        SC_TAIL="${v:i+1}"
+        [[ "$SC_TAIL" =~ ^[[:space:]]*$ ]] && SC_TAIL=""
+        ImportUnquote "${v:0:i+1}"
+        SC="$UQ"
+        return 0
+    fi
+    if [[ "$v" =~ [[:space:]]# ]]; then
+        SC_TAIL=" ${v#*"${BASH_REMATCH[0]}"}"
+        SC_TAIL=" #${SC_TAIL# }"
+        v="${v%%"${BASH_REMATCH[0]}"*}"
+    elif [[ "$v" == \#* ]]; then
+        SC_TAIL=" $v"
+        v=""
+    fi
+    SC="${v%"${v##*[![:space:]]}"}"
+}
+
+# ImportPort <app> <prefix> <spec>: give a published port the next free host
+# port and an env key. Sets PORT_NEW to the new spec and PORT_KEY, or leaves
+# PORT_NEW empty to keep the entry as it is.
+ImportPort() {
+    local app="$1" prefix="$2" spec="$3" proto="" body ip="" host="" ctr colons key
+    PORT_NEW=""
+    PORT_KEY=""
+    [[ "$spec" == *'$'* ]] && return 0
+    body="$spec"
+    if [[ "$body" == */* ]]; then
+        proto="${body##*/}"
+        body="${body%/*}"
+    fi
+    if [[ "$body" == *[* ]]; then
+        IMPORT_LOG+=("warn"$'\t'"$app: IPv6 port kept as is: $spec")
+        return 0
+    fi
+    colons="${body//[^:]/}"
+    case "${#colons}" in
+        0) ctr="$body" ;;
+        1) host="${body%%:*}"; ctr="${body#*:}" ;;
+        2) ip="${body%%:*}"; body="${body#*:}"; host="${body%%:*}"; ctr="${body#*:}" ;;
+        *)
+            IMPORT_LOG+=("warn"$'\t'"$app: port kept as is: $spec")
+            return 0
+            ;;
+    esac
+    if [[ "$ctr" == *-* || "$host" == *-* ]]; then
+        IMPORT_LOG+=("warn"$'\t'"$app: port range kept as is: $spec")
+        return 0
+    fi
+    [[ "$ctr" =~ ^[0-9]+$ ]] || return 0
+    key="${prefix}_PORT_${ctr}"
+    [[ -n "$proto" && "${proto,,}" != "tcp" ]] && key+="_${proto^^}"
+    ImportUniqueKey "$key"
+    key="$UKEY"
+    if ! TakeFreePort IMPORT_USED "$IMPORT_FLOOR"; then
+        Say bad "No free port from $IMPORT_FLOOR to 65535."
+        exit 1
+    fi
+    ImportSetEnv "$key" "$FREE_PORT"
+    IMPORT_LOG+=("info"$'\t'"$app: port $ctr${proto:+/$proto} → $FREE_PORT${host:+ (was $host)}  \${$key}")
+    PORT_KEY="$key"
+    PORT_NEW="${ip:+$ip:}\${$key}:$ctr${proto:+/$proto}"
+}
+
+# True for host paths that belong to the system, not to the app.
+ImportSystemPath() {
+    case "$1" in
+        /dev|/dev/*|/sys|/sys/*|/proc|/proc/*|/run|/run/*|/var/run|/var/run/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/usr|/usr/*|/boot|/boot/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# ImportVolume <app> <base> <spec>: move a bind mount under ${APPS}. Sets
+# VOL_NEW to the new spec and VOL_WAS to the old host path, or leaves VOL_NEW
+# empty to keep the entry. Named volumes and system paths are kept.
+ImportVolume() {
+    local app="$1" base="$2" spec="$3" host rest ctr mode="" name dir n=2
+    VOL_NEW=""
+    VOL_WAS=""
+    [[ "$spec" == *:* ]] || return 0
+    host="${spec%%:*}"
+    rest="${spec#*:}"
+    ctr="${rest%%:*}"
+    [[ "$rest" == *:* ]] && mode=":${rest#*:}"
+    [[ "$host" == *'$'* ]] && return 0
+    if [[ "$host" == /etc/localtime && "$ctr" == /etc/localtime ]]; then
+        if EnvGet TIME; then
+            VOL_NEW='${TIME}'
+        fi
+        return 0
+    fi
+    if [[ ( "$host" == /var/run/docker.sock || "$host" == /run/docker.sock ) && "$ctr" == /var/run/docker.sock && "$mode" == ":ro" ]]; then
+        if EnvGet DOCKER_SOCK; then
+            VOL_NEW='${DOCKER_SOCK}'
+        fi
+        return 0
+    fi
+    case "$host" in
+        /*|./*|../*|.|'~'|'~/'*) ;;
+        *) return 0 ;;
+    esac
+    ImportSystemPath "$host" && return 0
+    name="${ctr%/}"
+    name="${name##*/}"
+    name="${name//[^A-Za-z0-9._-]/_}"
+    [[ -z "$name" || "$name" == "." || "$name" == ".." ]] && name="data"
+    dir="$base/$name"
+    while [[ -n "${IMPORT_DIRS[$dir]+x}" ]]; do
+        dir="$base/$name-$n"
+        n=$((n + 1))
+    done
+    IMPORT_DIRS["$dir"]=1
+    VOL_NEW="$dir:$ctr$mode"
+    VOL_WAS="$host"
+    IMPORT_LOG+=("info"$'\t'"$app: $host → $dir")
+}
+
+# Per-app state while rewriting one service block.
+ImportResetApp() {
+    A_KEY="" A_KEYLINE="" A_CNAME="" A_HOST="" A_PREFIX="" A_BASE=""
+    A_LINES=()
+    A_PENDING=()
+    A_PENDING_KIND=""
+    A_PROP_INDENT=-1 A_PROP="" A_IMAGE_IDX=-1 A_HOSTNET=0
+    A_HAS_RESTART=0 A_HAS_LOGGING=0 A_HAS_NET=0
+    A_HAS_ENV=0 A_ENV_LAST=-1 A_ENV_LEAD="" A_ENV_STYLE="" A_ENV_ITEM_INDENT=-1 A_HAS_TZ=0
+    A_HAS_VOL=0 A_VOL_LAST=-1 A_VOL_LEAD="" A_HAS_TIME=0
+}
+
+ImportStartApp() {
+    local line="$1" key
+    ImportResetApp
+    key="${line#"${line%%[! ]*}"}"
+    key="${key%%:*}"
+    key="${key//\"/}"
+    key="${key//\'/}"
+    A_KEY="$key"
+    A_KEYLINE="$line"
+    if [[ ${#IMPORT_APPS[@]} -le 1 || "$key" == "$folder" ]]; then
+        A_PREFIX="$(ImportEnvName "$folder")"
+        A_CNAME="$folder"
+        A_HOST="$folder"
+        A_BASE="\${APPS}/$folder"
+    else
+        A_PREFIX="$(ImportEnvName "${folder}_${key}")"
+        A_CNAME="${folder}-${key}"
+        A_HOST="$key"
+        A_BASE="\${APPS}/$folder/$key"
+    fi
+    [[ -n "${IMPORT_HOSTNET[$key]+x}" ]] && A_HOSTNET=1
+    return 0
+}
+
+# Short port or volume entry: "- <value>".
+ImportShortItem() {
+    local kind="$1" line="$2" rest="$3" lead
+    lead="${line%%-*}-"
+    ImportScalar "$rest"
+    if [[ "$kind" == "ports" ]]; then
+        if [[ "$A_HOSTNET" -eq 0 ]]; then
+            ImportPort "$A_CNAME" "$A_PREFIX" "$SC"
+            if [[ -n "$PORT_NEW" ]]; then
+                A_LINES+=("$lead \"$PORT_NEW\"$SC_TAIL")
+                return 0
+            fi
+        else
+            IMPORT_LOG+=("warn"$'\t'"$A_CNAME: host network, so port $SC was kept as is.")
+        fi
+        A_LINES+=("$line")
+        return 0
+    fi
+    ImportVolume "$A_CNAME" "$A_BASE" "$SC"
+    [[ "$SC" == /etc/localtime:* || "$SC" == *'${TIME}'* ]] && A_HAS_TIME=1
+    if [[ -n "$VOL_NEW" ]]; then
+        if [[ -n "$VOL_WAS" ]]; then
+            A_LINES+=("$lead \"$VOL_NEW\" # was $VOL_WAS")
+        else
+            A_LINES+=("$lead $VOL_NEW$SC_TAIL")
+        fi
+    else
+        A_LINES+=("$line")
+    fi
+    A_VOL_LAST=$(( ${#A_LINES[@]} - 1 ))
+    A_VOL_LEAD="$lead"
+}
+
+# Replace the value of "key:" on a line, keeping its indent and any "- ".
+ImportSetLineValue() {
+    local line="$1" key="$2" value="$3" prefix
+    prefix="${line%%"$key:"*}"
+    printf '%s%s: "%s"' "$prefix" "$key" "$value"
+}
+
+# Long-syntax port or volume entry, collected in A_PENDING.
+ImportFinishPending() {
+    [[ ${#A_PENDING[@]} -gt 0 ]] || return 0
+    local kind="$A_PENDING_KIND" l t k i target="" pub_i=-1 pub="" proto="" type="" src_i=-1 src="" pad first
+    for i in "${!A_PENDING[@]}"; do
+        l="${A_PENDING[i]}"
+        t="${l#"${l%%[! ]*}"}"
+        t="${t#- }"
+        [[ "$t" =~ ^([A-Za-z_]+):[[:space:]]*(.*)$ ]] || continue
+        k="${BASH_REMATCH[1]}"
+        ImportScalar "${BASH_REMATCH[2]}"
+        case "$k" in
+            target) target="$SC" ;;
+            published) pub_i=$i; pub="$SC" ;;
+            protocol) proto="$SC" ;;
+            type) type="$SC" ;;
+            source) src_i=$i; src="$SC" ;;
+        esac
+    done
+    if [[ "$kind" == "ports" && "$A_HOSTNET" -eq 0 && "$target" =~ ^[0-9]+$ && "$pub" != *'$'* ]]; then
+        ImportPort "$A_CNAME" "$A_PREFIX" "${target}${proto:+/$proto}"
+        if [[ -n "$PORT_KEY" ]]; then
+            if (( pub_i >= 0 )); then
+                A_PENDING[pub_i]="$(ImportSetLineValue "${A_PENDING[pub_i]}" published "\${$PORT_KEY}")"
+            else
+                first="${A_PENDING[0]}"
+                first="${first%%-*}"
+                printf -v pad '%*s' $(( ${#first} + 2 )) ''
+                A_PENDING+=("${pad}published: \"\${$PORT_KEY}\"")
+            fi
+        fi
+    fi
+    if [[ "$kind" == "volumes" && "$src_i" -ge 0 && ( "$type" == "bind" || -z "$type" ) ]]; then
+        ImportVolume "$A_CNAME" "$A_BASE" "$src:$target"
+        if [[ -n "$VOL_WAS" ]]; then
+            A_PENDING[src_i]="$(ImportSetLineValue "${A_PENDING[src_i]}" source "${VOL_NEW%%:*}") # was $VOL_WAS"
+        fi
+        [[ "$src" == /etc/localtime ]] && A_HAS_TIME=1
+    fi
+    A_LINES+=("${A_PENDING[@]}")
+    if [[ "$kind" == "volumes" ]]; then
+        A_VOL_LAST=$(( ${#A_LINES[@]} - 1 ))
+        first="${A_PENDING[0]}"
+        A_VOL_LEAD="${first%%-*}-"
+    fi
+    A_PENDING=()
+    A_PENDING_KIND=""
+}
+
+# ImportEnvEntry <key> <value>: sets ENV_NEW to the ${KEY} that replaces the
+# value (and records the key for the service .env), or empty to keep it.
+ImportEnvEntry() {
+    local key="$1" val="$2" literal k
+    ENV_NEW=""
+    case "$key" in
+        PUID|PGID|TZ)
+            if EnvGet "$key"; then
+                ENV_NEW="\${$key}"
+                return 0
+            fi
+            ;;
+    esac
+    [[ -z "$val" ]] && return 0
+    literal="${val//\$\$/}"
+    # A value that uses other variables stays in the compose file.
+    [[ "$literal" == *'$'* ]] && return 0
+    literal="${val//\$\$/\$}"
+    if [[ "$literal" == *\'* && "$literal" =~ [\"\\\$] ]]; then
+        return 0
+    fi
+    k="$(ImportEnvName "${A_PREFIX}_${key}")"
+    ImportUniqueKey "$k"
+    ImportSetEnv "$UKEY" "$literal"
+    ENV_NEW="\${$UKEY}"
+}
+
+ImportEnvItem() {
+    local line="$1" indent="$2" trimmed="$3" lead rest entry k v
+    if [[ "$trimmed" == "- "* ]]; then
+        lead="${line%%-*}-"
+        rest="${trimmed#- }"
+        ImportScalar "$rest"
+        entry="$SC"
+        A_ENV_STYLE="list"
+        A_ENV_LEAD="$lead"
+        A_ENV_ITEM_INDENT=$indent
+        k="${entry%%=*}"
+        [[ "$k" == "TZ" ]] && A_HAS_TZ=1
+        if [[ "$entry" == *=* ]]; then
+            v="${entry#*=}"
+            ImportEnvEntry "$k" "$v"
+            if [[ -n "$ENV_NEW" ]]; then
+                A_LINES+=("$lead $k=$ENV_NEW$SC_TAIL")
+                A_ENV_LAST=$(( ${#A_LINES[@]} - 1 ))
+                return 0
+            fi
+        fi
+        A_LINES+=("$line")
+        A_ENV_LAST=$(( ${#A_LINES[@]} - 1 ))
+        return 0
+    fi
+    if (( A_ENV_ITEM_INDENT < 0 || indent == A_ENV_ITEM_INDENT )) && [[ "$trimmed" =~ ^([A-Za-z_][A-Za-z0-9_.-]*)[[:space:]]*:(.*)$ ]]; then
+        k="${BASH_REMATCH[1]}"
+        rest="${BASH_REMATCH[2]}"
+        A_ENV_STYLE="map"
+        A_ENV_ITEM_INDENT=$indent
+        A_ENV_LEAD="${line%%[! ]*}"
+        [[ "$k" == "TZ" ]] && A_HAS_TZ=1
+        ImportScalar "$rest"
+        if [[ "$SC" != "|"* && "$SC" != ">"* ]]; then
+            ImportEnvEntry "$k" "$SC"
+            if [[ -n "$ENV_NEW" ]]; then
+                A_LINES+=("$A_ENV_LEAD$k: \"$ENV_NEW\"$SC_TAIL")
+                A_ENV_LAST=$(( ${#A_LINES[@]} - 1 ))
+                return 0
+            fi
+        fi
+        A_LINES+=("$line")
+        A_ENV_LAST=$(( ${#A_LINES[@]} - 1 ))
+        return 0
+    fi
+    A_LINES+=("$line")
+    (( A_ENV_LAST >= 0 )) && A_ENV_LAST=$(( ${#A_LINES[@]} - 1 ))
+    return 0
+}
+
+# A line inside the current app block.
+ImportAppLine() {
+    local line="$1" indent="$2" trimmed="$3" key rest
+    (( A_PROP_INDENT < 0 )) && A_PROP_INDENT=$indent
+    if (( indent <= A_PROP_INDENT )); then
+        ImportFinishPending
+        key="${trimmed%%:*}"
+        rest="${trimmed#*:}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+        A_PROP="$key"
+        case "$key" in
+            container_name|hostname)
+                A_PROP="dropped"
+                return 0
+                ;;
+            restart) A_HAS_RESTART=1 ;;
+            logging) A_HAS_LOGGING=1 ;;
+            network_mode|networks) A_HAS_NET=1 ;;
+            image) A_IMAGE_IDX=${#A_LINES[@]} ;;
+            ports|volumes|environment)
+                [[ "$key" == "environment" ]] && A_HAS_ENV=1
+                [[ "$key" == "volumes" ]] && A_HAS_VOL=1
+                if [[ -n "$rest" && "$rest" != \#* ]]; then
+                    IMPORT_LOG+=("warn"$'\t'"$A_KEY: $key written on one line was kept as is.")
+                    A_PROP="flow"
+                fi
+                ;;
+        esac
+        A_LINES+=("$line")
+        return 0
+    fi
+    case "$A_PROP" in
+        dropped)
+            return 0
+            ;;
+        ports|volumes)
+            if [[ "$trimmed" == "- "* || "$trimmed" == "-" ]]; then
+                ImportFinishPending
+                rest="${trimmed#-}"
+                rest="${rest#"${rest%%[![:space:]]*}"}"
+                if [[ -z "$rest" || "$rest" =~ ^[A-Za-z_]+:([[:space:]]|$) ]]; then
+                    A_PENDING=("$line")
+                    A_PENDING_KIND="$A_PROP"
+                    return 0
+                fi
+                ImportShortItem "$A_PROP" "$line" "$rest"
+                return 0
+            fi
+            if [[ ${#A_PENDING[@]} -gt 0 ]]; then
+                A_PENDING+=("$line")
+                return 0
+            fi
+            ;;
+        environment)
+            ImportEnvItem "$line" "$indent" "$trimmed"
+            return 0
+            ;;
+    esac
+    A_LINES+=("$line")
+}
+
+# Write the current app to IMPORT_OUT with the house lines added.
+ImportFlushApp() {
+    [[ -n "${A_KEY:-}" ]] || return 0
+    ImportFinishPending
+    local pad i n need_tz=0 need_time=0 added=0
+    local -a tail=()
+    local pi="$A_PROP_INDENT"
+    (( pi < 0 )) && pi=4
+    printf -v pad '%*s' "$pi" ''
+    if EnvGet TZ && [[ "$A_HAS_TZ" -eq 0 && ( "$A_HAS_ENV" -eq 0 || "$A_ENV_LAST" -ge 0 ) ]]; then
+        need_tz=1
+    fi
+    if EnvGet TIME && [[ "$A_HAS_TIME" -eq 0 && ( "$A_HAS_VOL" -eq 0 || "$A_VOL_LAST" -ge 0 ) ]]; then
+        need_time=1
+    fi
+    # Keep trailing blank lines after the lines added below.
+    n=${#A_LINES[@]}
+    while (( n > 0 )) && [[ -z "${A_LINES[n-1]//[[:space:]]/}" ]]; do
+        tail=("" "${tail[@]}")
+        n=$((n - 1))
+    done
+    IMPORT_OUT+=("$A_KEYLINE")
+    IMPORT_OUT+=("${pad}container_name: \"$A_CNAME\"")
+    [[ "$A_HOSTNET" -eq 1 ]] || IMPORT_OUT+=("${pad}hostname: \"$A_HOST\"")
+    for ((i = 0; i < n; i++)); do
+        IMPORT_OUT+=("${A_LINES[i]}")
+        if (( i == A_IMAGE_IDX )); then
+            ImportAddRunLines "$pad"
+            added=1
+        fi
+        if (( i == A_ENV_LAST && need_tz == 1 )); then
+            if [[ "$A_ENV_STYLE" == "map" ]]; then
+                IMPORT_OUT+=("${A_ENV_LEAD}TZ: \"\${TZ}\"")
+            else
+                IMPORT_OUT+=("$A_ENV_LEAD TZ=\${TZ}")
+            fi
+        fi
+        if (( i == A_VOL_LAST && need_time == 1 )); then
+            IMPORT_OUT+=("$A_VOL_LEAD \${TIME}")
+        fi
+    done
+    [[ "$added" -eq 1 ]] || ImportAddRunLines "$pad"
+    if [[ "$need_time" -eq 1 && "$A_HAS_VOL" -eq 0 ]]; then
+        IMPORT_OUT+=("${pad}volumes:" "${pad}  - \${TIME}")
+    fi
+    if [[ "$need_tz" -eq 1 && "$A_HAS_ENV" -eq 0 ]]; then
+        IMPORT_OUT+=("${pad}environment:" "${pad}  - TZ=\${TZ}")
+    fi
+    if [[ "$A_HAS_LOGGING" -eq 0 ]] && EnvGet DOCKERLOGGING_MAXFILE && EnvGet DOCKERLOGGING_MAXSIZE; then
+        IMPORT_OUT+=(
+            "${pad}logging:"
+            "${pad}  driver: json-file"
+            "${pad}  options:"
+            "${pad}    max-file: \${DOCKERLOGGING_MAXFILE}"
+            "${pad}    max-size: \${DOCKERLOGGING_MAXSIZE}"
+        )
+    fi
+    [[ ${#tail[@]} -gt 0 ]] && IMPORT_OUT+=("${tail[@]}")
+    ImportResetApp
+}
+
+# restart and network_mode go right after image, like the stub.
+ImportAddRunLines() {
+    local pad="$1"
+    [[ "$A_HAS_RESTART" -eq 1 ]] || IMPORT_OUT+=("${pad}restart: unless-stopped")
+    if [[ "$A_HAS_NET" -eq 0 && ${#IMPORT_APPS[@]} -le 1 ]]; then
+        IMPORT_OUT+=("${pad}network_mode: bridge #comment out if using multiple networks or containers")
+    fi
+}
+
+# Prints "app<TAB>key" for each service key and "host<TAB>key" for each one
+# with network_mode: host. No YAML parser: reads the services block by indent.
+ImportScanApps() {
+    awk '
+        { sub(/\r$/, "") }
+        /^services[ \t]*:/ { s = 1; next }
+        /^[^ \t#]/ { s = 0; next }
+        !s || /^[ \t]*(#.*)?$/ { next }
+        {
+            match($0, /^ */)
+            if (!i) i = RLENGTH
+            if (RLENGTH == i) {
+                k = substr($0, i + 1)
+                sub(/[ \t]*:.*$/, "", k)
+                gsub(/["\047]/, "", k)
+                app = k
+                print "app\t" k
+                next
+            }
+            if ($0 ~ /^[ \t]+network_mode:[ \t]*["\047]?host["\047]?[ \t]*(#.*)?$/) print "host\t" app
+        }
+    ' <<<"$1"
+}
+
+# Compose text → IMPORT_OUT in the house layout.
+ImportRewrite() {
+    local text="$1" line trimmed indent key in_svc=0 svc_indent=-1 kind name
+    IMPORT_OUT=("name: \"$folder\"")
+    IMPORT_APPS=()
+    IMPORT_HOSTNET=()
+    while IFS=$'\t' read -r kind name; do
+        case "$kind" in
+            app) IMPORT_APPS+=("$name") ;;
+            host) IMPORT_HOSTNET["$name"]=1 ;;
+        esac
+    done < <(ImportScanApps "$text")
+    ImportResetApp
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        if [[ "$line" == $'\t'* ]]; then
+            Say bad "The paste is indented with tabs. Compose files need spaces."
+            exit 1
+        fi
+        trimmed="${line#"${line%%[! ]*}"}"
+        indent=$(( ${#line} - ${#trimmed} ))
+        if [[ -z "${trimmed//[[:space:]]/}" || "$trimmed" == \#* ]]; then
+            if [[ -n "$A_KEY" ]]; then
+                # A blank line or comment closes a long-syntax entry first.
+                ImportFinishPending
+                A_LINES+=("$line")
+            else
+                IMPORT_OUT+=("$line")
+            fi
+            continue
+        fi
+        [[ "$trimmed" == "---" || "$trimmed" == "..." ]] && continue
+        if (( indent == 0 )); then
+            ImportFlushApp
+            in_svc=0
+            key="${trimmed%%:*}"
+            case "$key" in
+                version|name) continue ;;
+                services)
+                    in_svc=1
+                    svc_indent=-1
+                    IMPORT_OUT+=("services:")
+                    continue
+                    ;;
+            esac
+            IMPORT_OUT+=("$line")
+            continue
+        fi
+        if (( in_svc == 0 )); then
+            IMPORT_OUT+=("$line")
+            continue
+        fi
+        (( svc_indent < 0 )) && svc_indent=$indent
+        if (( indent <= svc_indent )); then
+            ImportFlushApp
+            ImportStartApp "$line"
+            continue
+        fi
+        ImportAppLine "$line" "$indent" "$trimmed"
+    done <<<"$text"
+    ImportFlushApp
+    # Drop blank lines at the end.
+    while [[ ${#IMPORT_OUT[@]} -gt 0 && -z "${IMPORT_OUT[-1]//[[:space:]]/}" ]]; do
+        unset 'IMPORT_OUT[-1]'
+    done
+}
+
+# How a value is written to the service .env: bare when safe, else quoted.
+ImportEnvFileValue() {
+    local v="$1"
+    if [[ "$v" =~ ^[A-Za-z0-9_./:@,+=%-]*$ ]]; then
+        printf '%s' "$v"
+    elif [[ "$v" != *\'* ]]; then
+        printf "'%s'" "$v"
+    else
+        printf '"%s"' "$v"
+    fi
+}
+
+ImportCheckName() {
+    if ! ValidServiceName "$1"; then
+        Say bad "Invalid service name: $1"
+        Say info "Use letters, numbers, dot, dash, or underscore."
+        return 1
+    fi
+    if [[ -e "$APPS/$1" || -e "$(ArchiveDir)/$1" ]]; then
+        Say bad "Service already exists: $1"
+        return 1
+    fi
+    return 0
+}
+
+# A folder name suggestion: --name, else the image name; for compose, the
+# only app's key, else the file's name: line.
+ImportDefaultName() {
+    local kind="$1" v=""
+    if [[ "$kind" == "run" ]]; then
+        v="$RUN_NAME"
+        if [[ -z "$v" ]]; then
+            v="${RUN_IMAGE%%@*}"
+            v="${v##*/}"
+            v="${v%%:*}"
+        fi
+    elif [[ ${#IMPORT_APPS[@]} -eq 1 ]]; then
+        v="${IMPORT_APPS[0]}"
+    else
+        v="$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\''[:space:]#]+).*/\1/p' <<<"$IMPORT_TEXT" | head -n 1)"
+    fi
+    v="${v,,}"
+    v="${v//[^a-z0-9._-]/-}"
+    printf '%s' "$v"
+}
+
+ImportLoadKnownKeys() {
+    local f line
+    IMPORT_KNOWN=()
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] && IMPORT_KNOWN["${BASH_REMATCH[2]}"]=1
+        done <"$f"
+    done < <(AllEnvFiles)
+}
+
+# docker compose config -q on the result. Return 1 when it fails, 0 when it
+# passes or docker is not available here.
+ImportValidate() {
+    local dir="$IMPORT_TMP/check" err key line
+    mkdir -p "$dir" || return 0
+    printf '%s\n' "${IMPORT_OUT[@]}" >"$dir/$COMPOSE_FILE"
+    : >"$dir/import.env"
+    for key in "${IMPORT_ENV_ORDER[@]}"; do
+        printf '%s=%s\n' "$key" "$(ImportEnvFileValue "${IMPORT_ENV_VAL[$key]}")" >>"$dir/import.env"
+    done
+    if ! ( CheckDockerCompose ) >/dev/null 2>&1; then
+        Say info "Docker Compose not found here; skipped the compose check."
+        return 0
+    fi
+    CheckDockerCompose
+    if err="$("${DockerCmd[@]}" --file "$dir/$COMPOSE_FILE" --env-file "$envFile" --env-file "$dir/import.env" config -q 2>&1 </dev/null)"; then
+        Say ok "docker compose config: valid"
+        return 0
+    fi
+    # An env_file the paste names is not in the new folder yet; that is for
+    # the user to copy in, not a problem with the file.
+    if [[ "$err" == *"env file"*"not found"* ]]; then
+        Say warn "An env_file it lists is not in $folder yet. Copy it in before dc up."
+        return 0
+    fi
+    Say bad "docker compose config found a problem:"
+    while IFS= read -r line; do
+        printf '     %s\n' "$line"
+    done <<<"$err"
+    return 1
+}
+
+Import() {
+    local kind first compose name default answer target svc_env key line level msg valid=1
+    Banner "import"
+    if [[ -n "${folder:-}" && "$folder" != "all" ]]; then
+        ImportCheckName "$folder" || exit 1
+    else
+        folder=""
+    fi
+    IMPORT_TMP="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$IMPORT_TMP"' EXIT
+    IMPORT_LOG=()
+    IMPORT_ENV_ORDER=()
+    IMPORT_ENV_VAL=()
+    IMPORT_TAKEN=()
+    IMPORT_DIRS=()
+    IMPORT_USED=()
+
+    ImportRead
+    if [[ -z "${IMPORT_TEXT//[[:space:]]/}" ]]; then
+        Say bad "Nothing was pasted."
+        Say info "dc import myapp, then paste; or dc import myapp < file"
+        exit 1
+    fi
+    first="$(ImportFirstLine "$IMPORT_TEXT")"
+    if ImportIsRun "$first"; then
+        kind="run"
+        if ! ImportTokenize "$IMPORT_TEXT"; then
+            Say bad "A quote in the docker run command is not closed."
+            exit 1
+        fi
+        ImportParseRun || exit 1
+        ImportRunCompose >"$IMPORT_TMP/run.yml" || exit 1
+        compose="$(<"$IMPORT_TMP/run.yml")"
+        Say ok "Read a docker run command for $RUN_IMAGE."
+        [[ -n "$IMPORT_TRAILING" ]] && Say warn "Ignored after the command: ${IMPORT_TRAILING:0:60}"
+    elif grep -qE '^services[[:space:]]*:' <<<"$IMPORT_TEXT"; then
+        kind="compose"
+        compose="$IMPORT_TEXT"
+        Say ok "Read a compose file."
+    else
+        Say bad "That is not a docker run command or a compose file with services:."
+        exit 1
+    fi
+
+    if [[ -z "$folder" ]]; then
+        IMPORT_APPS=()
+        while IFS=$'\t' read -r line name; do
+            [[ "$line" == "app" ]] && IMPORT_APPS+=("$name")
+        done < <(ImportScanApps "$compose")
+        default="$(ImportDefaultName "$kind")"
+        name="$(Ask "Service name${default:+ [$default]}:")"
+        name="${name:-$default}"
+        folder="${name,,}"
+        ImportCheckName "$folder" || exit 1
+    fi
+
+    IMPORT_FLOOR="$(EnvStartingPort)"
+    LoadEnvPorts IMPORT_USED
+    LoadListeningPorts IMPORT_USED
+    ImportLoadKnownKeys
+    ImportRewrite "$compose"
+    if [[ ${#IMPORT_APPS[@]} -eq 0 ]]; then
+        Say bad "No services found in the paste."
+        exit 1
+    fi
+
+    target="$APPS/$folder/$COMPOSE_FILE_DISABLED"
+    svc_env="$APPS/$folder/.env"
+    printf '\n'
+    Say info "$folder/$COMPOSE_FILE_DISABLED"
+    for line in "${IMPORT_OUT[@]}"; do
+        printf '    %b%s%b\n' "$c_dim" "$line" "$c_reset"
+    done
+    printf '\n'
+    if [[ ${#IMPORT_ENV_ORDER[@]} -gt 0 ]]; then
+        Say info "$folder/.env"
+        for key in "${IMPORT_ENV_ORDER[@]}"; do
+            printf '    %b%s%b=%s\n' "$c_teal" "$key" "$c_reset" "$(ImportEnvFileValue "${IMPORT_ENV_VAL[$key]}")"
+        done
+        printf '\n'
+    fi
+    for line in "${IMPORT_LOG[@]}"; do
+        level="${line%%$'\t'*}"
+        msg="${line#*$'\t'}"
+        Say "$level" "$msg"
+    done
+    ImportValidate || valid=0
+
+    if [[ "$valid" -eq 1 ]]; then
+        answer="$(Ask "Write $folder (disabled) with ${#IMPORT_ENV_ORDER[@]} key(s) in $folder/.env? [y/N]")"
+    else
+        answer="$(Ask "Write it anyway (disabled) so you can fix it with dc edit? [y/N]")"
+    fi
+    if [[ "$answer" != [yY] ]]; then
+        Say info "Nothing written."
+        return 0
+    fi
+
+    if ! mkdir -p "$APPS/$folder" || ! printf '%s\n' "${IMPORT_OUT[@]}" >"$target"; then
+        Say bad "Could not write $target."
+        exit 1
+    fi
+    Say ok "Wrote $target"
+    if [[ ${#IMPORT_ENV_ORDER[@]} -gt 0 ]]; then
+        # The folder is new, so its .env is too; dc loads it after the
+        # project .env for this service only.
+        {
+            printf '# %s service env\n' "$folder"
+            for key in "${IMPORT_ENV_ORDER[@]}"; do
+                printf '%s=%s\n' "$key" "$(ImportEnvFileValue "${IMPORT_ENV_VAL[$key]}")"
+            done
+        } >"$svc_env" || {
+            Say bad "Could not write $svc_env."
+            exit 1
+        }
+        Say ok "Wrote ${#IMPORT_ENV_ORDER[@]} key(s) to $svc_env"
+    fi
+    Say warn "Disabled until you check it."
+    Say info "dc edit $folder"
+    Say info "dc up $folder"
+}
+
 TidyFixedHeader() {
     case "$1" in
         "Script Settings"|"Universal Settings"|"User Specific Settings"|"Ports"|"Other") return 0 ;;
@@ -5137,7 +6539,7 @@ LoadListeningPorts() {
 }
 
 NextPort() {
-    local floor start="" port
+    local floor start=""
     local -A used=()
 
     Banner "nextport"
@@ -5171,14 +6573,28 @@ NextPort() {
     fi
     LoadEnvPorts used
     LoadListeningPorts used
-    for ((port=start; port<=65535; port++)); do
-        [[ -n "${used[$port]+x}" ]] && continue
-        Say ok "$port"
+    if TakeFreePort used "$start"; then
+        Say ok "$FREE_PORT"
         Say info "Free from env files and listening ports."
         return 0
-    done
+    fi
     Say bad "No free port from $start to 65535."
     exit 1
+}
+
+# TakeFreePort <used map name> <start>: sets FREE_PORT to the first port from
+# start that is not in the map and marks it used, so the next call skips it.
+# Return 1 when none is free.
+TakeFreePort() {
+    local -n _tfp_used=$1
+    local port
+    for ((port = $2; port <= 65535; port++)); do
+        [[ -n "${_tfp_used[$port]+x}" ]] && continue
+        _tfp_used["$port"]=1
+        FREE_PORT="$port"
+        return 0
+    done
+    return 1
 }
 
 CheckPorts() {
