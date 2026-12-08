@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.5.0
-### ChangeNotes: import turns a pasted docker run command or compose file into a new service, with next free ports and keys in the service .env.
+VERSION=v2.5.1
+### ChangeNotes: import offers random secrets, next free ports, and typed values for compose variables that have no value.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -6089,6 +6089,219 @@ ImportLoadKnownKeys() {
     done < <(AllEnvFiles)
 }
 
+# Each ${VAR} or $VAR in compose text on stdin, as name<TAB>mode<TAB>message.
+# mode is "default" (${VAR:-x}, ${VAR-x}, ${VAR:+x}), "required" (${VAR:?msg},
+# message is msg), or "plain". Skips $$ and full-line # comments.
+ImportVarRefs() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            s = $0
+            gsub(/[$][$]/, "", s)
+            while (match(s, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
+                n = substr(s, RSTART, RLENGTH)
+                rest = substr(s, RSTART + RLENGTH)
+                brace = (substr(n, 2, 1) == "{")
+                sub(/^[$][{]?/, "", n)
+                mode = "plain"; msg = ""
+                if (brace && rest ~ /^:?[-+]/) {
+                    mode = "default"
+                } else if (brace && rest ~ /^:?[?]/) {
+                    mode = "required"
+                    msg = rest
+                    sub(/^:?[?]/, "", msg)
+                    e = index(msg, "}")
+                    if (e) msg = substr(msg, 1, e - 1)
+                }
+                print n "\t" mode "\t" msg
+                s = rest
+            }
+        }
+    '
+}
+
+# True for a name that holds a secret this host can make up itself. API and
+# access keys usually come from another service, so they are left to the user.
+ImportSecretName() {
+    local n="${1^^}"
+    [[ "$n" == *API_KEY* || "$n" == *ACCESS_KEY* ]] && return 1
+    [[ "_${n}_" =~ _(PASSWORD|PASSWD|PASS|PASSPHRASE|SECRET|SECRETS|TOKEN|KEY|SALT|PEPPER)_ ]] && return 0
+    [[ "$n" == *PASSWORD* || "$n" == *SECRET* ]]
+}
+
+# ImportRandom <length>: letters and digits only, so the value is safe in a
+# .env, YAML, and a database URL.
+ImportRandom() {
+    local want="$1" s=""
+    while (( ${#s} < want )); do
+        if [[ -r /dev/urandom ]]; then
+            s+="$(LC_ALL=C tr -dc 'A-Za-z0-9' < <(head -c 512 /dev/urandom))"
+        elif command -v openssl >/dev/null 2>&1; then
+            s+="$(openssl rand -hex 32)"
+        else
+            return 1
+        fi
+    done
+    printf '%s' "${s:0:want}"
+}
+
+ImportB64Url() {
+    openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+# ImportJwt <role> <secret>: an HS256 token for that role, good for five
+# years, like the ANON_KEY and SERVICE_ROLE_KEY a Supabase stack signs with
+# its JWT_SECRET.
+ImportJwt() {
+    local role="$1" secret="$2" now exp head body sig
+    now="$(date +%s)"
+    exp=$((now + 5 * 365 * 24 * 3600))
+    head="$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | ImportB64Url)" || return 1
+    body="$(printf '{"role":"%s","iss":"supabase","iat":%s,"exp":%s}' "$role" "$now" "$exp" | ImportB64Url)" || return 1
+    sig="$(printf '%s.%s' "$head" "$body" | openssl dgst -sha256 -hmac "$secret" -binary | ImportB64Url)" || return 1
+    [[ -n "$sig" ]] || return 1
+    printf '%s.%s.%s' "$head" "$body" "$sig"
+}
+
+# Vars the pasted compose uses with no default and no value in the project
+# .env, this import's keys, or the shell. Offers random secrets and next free
+# ports for them, lets the user type the rest, and adds them all to the
+# service .env (empty when skipped) so docker compose has a value for each.
+ImportFillUnset() {
+    local line name mode m answer kind value jwt_secret="" generated=0 typed=0 empty=0
+    local port_re='^[[:space:]]*-[[:space:]]*["'\'']?([0-9.]+:|\$\{[A-Za-z0-9_]+\}:)?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?:[0-9]'
+    local pub_re='^[[:space:]]*published:[[:space:]]*["'\'']?\$\{?([A-Za-z_][A-Za-z0-9_]*)'
+    local -a order=() missing=() auto=() other=()
+    local -A seen=() need=() hint=() known=() kinds=() portvar=()
+
+    if [[ -n "${envFile:-}" && -f "$envFile" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] && known["${BASH_REMATCH[2]}"]=1
+        done <"$envFile"
+    fi
+    for name in "${IMPORT_ENV_ORDER[@]}"; do known["$name"]=1; done
+    for name in "${!SHELL_ENV[@]}"; do known["$name"]=1; done
+
+    while IFS=$'\t' read -r name mode m; do
+        [[ -n "$name" ]] || continue
+        if [[ -z "${seen[$name]+x}" ]]; then
+            seen["$name"]=1
+            order+=("$name")
+        fi
+        [[ "$mode" != "default" ]] && need["$name"]=1
+        [[ -n "$m" && -z "${hint[$name]:-}" ]] && hint["$name"]="$m"
+    done < <(printf '%s\n' "${IMPORT_OUT[@]}" | ImportVarRefs)
+
+    for line in "${IMPORT_OUT[@]}"; do
+        if [[ "$line" =~ $port_re ]]; then
+            portvar["${BASH_REMATCH[2]}"]=1
+        elif [[ "$line" =~ $pub_re ]]; then
+            portvar["${BASH_REMATCH[1]}"]=1
+        fi
+    done
+
+    for name in "${order[@]}"; do
+        [[ -n "${need[$name]+x}" && -z "${known[$name]+x}" ]] && missing+=("$name")
+    done
+    [[ ${#missing[@]} -gt 0 ]] || return 0
+
+    # JWT_SECRET first, so a token signed with it can follow.
+    for name in "${missing[@]}"; do
+        if [[ -n "${portvar[$name]+x}" ]]; then
+            kinds["$name"]="port"
+        elif [[ "$name" == "ANON_KEY" || "$name" == "SERVICE_ROLE_KEY" ]] && [[ " ${missing[*]} " == *" JWT_SECRET "* ]] && command -v openssl >/dev/null 2>&1; then
+            kinds["$name"]="token"
+        elif ImportSecretName "$name"; then
+            kinds["$name"]="secret"
+        else
+            kinds["$name"]="other"
+        fi
+    done
+    for name in "${missing[@]}"; do
+        [[ "${kinds[$name]}" == "other" ]] && other+=("$name") || auto+=("$name")
+    done
+
+    Say warn "${#missing[@]} var(s) in the compose file have no value:"
+    for name in "${missing[@]}"; do
+        case "${kinds[$name]}" in
+            port) kind="next free port" ;;
+            secret) kind="random secret" ;;
+            token) kind="token signed with JWT_SECRET" ;;
+            *) kind="${hint[$name]:-}" ;;
+        esac
+        printf '    %b%s%b  %b%s%b\n' "$c_teal" "$name" "$c_reset" "$c_dim" "$kind" "$c_reset"
+    done
+    printf '\n'
+
+    if [[ ${#auto[@]} -gt 0 ]]; then
+        answer="$(Ask "Make the ${#auto[@]} secret(s) and port(s) now? [Y/n]")"
+        if [[ -z "$answer" || "$answer" == [yY] ]]; then
+            for name in "${missing[@]}"; do
+                [[ "${kinds[$name]}" == "secret" ]] || continue
+                if [[ "${name^^}" == *KEY_BASE* ]]; then
+                    value="$(ImportRandom 64)"
+                else
+                    value="$(ImportRandom 32)"
+                fi
+                kinds["$name"]="done"
+                IMPORT_ENV_VAL["$name"]="$value"
+                [[ "$name" == "JWT_SECRET" ]] && jwt_secret="$value"
+                generated=$((generated + 1))
+            done
+            for name in "${missing[@]}"; do
+                case "${kinds[$name]}" in
+                    port)
+                        if ! TakeFreePort IMPORT_USED "$IMPORT_FLOOR"; then
+                            Say bad "No free port from $IMPORT_FLOOR to 65535."
+                            exit 1
+                        fi
+                        IMPORT_ENV_VAL["$name"]="$FREE_PORT"
+                        ;;
+                    token)
+                        [[ -n "$jwt_secret" ]] || continue
+                        if [[ "$name" == "ANON_KEY" ]]; then
+                            value="$(ImportJwt anon "$jwt_secret")" || value=""
+                        else
+                            value="$(ImportJwt service_role "$jwt_secret")" || value=""
+                        fi
+                        [[ -n "$value" ]] || continue
+                        IMPORT_ENV_VAL["$name"]="$value"
+                        ;;
+                    *) continue ;;
+                esac
+                kinds["$name"]="done"
+                generated=$((generated + 1))
+            done
+        fi
+    fi
+
+    if [[ ${#other[@]} -gt 0 ]]; then
+        answer="$(Ask "Type values for the other ${#other[@]} now? Enter skips one. [y/N]")"
+        if [[ "$answer" == [yY] ]]; then
+            for name in "${other[@]}"; do
+                value="$(Ask "$name${hint[$name]:+ (${hint[$name]})}:")"
+                [[ -n "$value" ]] || continue
+                IMPORT_ENV_VAL["$name"]="$value"
+                kinds["$name"]="done"
+                typed=$((typed + 1))
+            done
+        fi
+    fi
+
+    for name in "${missing[@]}"; do
+        IMPORT_ENV_ORDER+=("$name")
+        IMPORT_TAKEN["$name"]=1
+        if [[ "${kinds[$name]}" != "done" ]]; then
+            IMPORT_ENV_VAL["$name"]=""
+            empty=$((empty + 1))
+        fi
+    done
+    [[ "$generated" -gt 0 ]] && IMPORT_LOG+=("ok"$'\t'"Made $generated secret(s) and port(s) for $folder/.env")
+    [[ "$typed" -gt 0 ]] && IMPORT_LOG+=("ok"$'\t'"Set $typed value(s) you typed")
+    [[ "$empty" -gt 0 ]] && IMPORT_LOG+=("warn"$'\t'"$empty key(s) left empty in $folder/.env; fill them in before dc up (dc env $folder)")
+    return 0
+}
+
 # docker compose config -q on the result. Return 1 when it fails, 0 when it
 # passes or docker is not available here.
 ImportValidate() {
@@ -6195,6 +6408,7 @@ Import() {
         printf '    %b%s%b\n' "$c_dim" "$line" "$c_reset"
     done
     printf '\n'
+    ImportFillUnset
     if [[ ${#IMPORT_ENV_ORDER[@]} -gt 0 ]]; then
         Say info "$folder/.env"
         for key in "${IMPORT_ENV_ORDER[@]}"; do

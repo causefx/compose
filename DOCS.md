@@ -383,6 +383,17 @@ What it changes:
 
 Keys that already exist in an env file get `_2`, `_3`, … instead of being reused. Keys and port numbers go in `APPS/<folder>/.env`, the service env file `dc` loads after the project `.env`; the project `.env` is never changed.
 
+Variables the paste uses with no default (`${POSTGRES_PASSWORD}`, `${ANON_KEY:?…}`) and no value in the project `.env` or the shell are listed, and import offers to fill them:
+
+| Kind | Value |
+| --- | --- |
+| Host port (`${KONG_HTTP_PORT}:8000`, `published: ${X}`) | Next free port |
+| Secret (`PASSWORD`, `SECRET`, `TOKEN`, `KEY`, `SALT` in the name; not `API_KEY` or `ACCESS_KEY`) | 32 random letters and digits (64 for `*KEY_BASE`) |
+| `ANON_KEY` / `SERVICE_ROLE_KEY` when `JWT_SECRET` is made too | Supabase-style HS256 token for `anon` / `service_role`, signed with that `JWT_SECRET` (needs `openssl`) |
+| Anything else | Typed in, one prompt each, or left empty |
+
+Every listed key goes in `APPS/<folder>/.env`, empty when skipped, so `dc env <folder>` shows what is left to fill in.
+
 `docker run` flags become their compose keys (`-p`, `-v`, `--mount`, `-e`, `--env-file`, `--restart`, `--network`, `--device`, `--cap-add`, `--gpus`, `--ulimit`, `--health-*`, `-u`, `-w`, `--entrypoint`, and more); words after the image become `command`. linuxserver.io `` `#optional` `` markers are ignored. A flag it does not know stays as a `# unhandled docker run flag:` comment, and `--log-driver` / `--log-opt` give way to the logging block. Text after an unquoted `;`, `&&`, or `|` is ignored. Nothing in the paste is ever run.
 
 Before asking, shows the compose file, the new keys, and every port and path change, then runs `docker compose config -q` on the result when Docker is available. An `env_file` that is not in the new folder yet is a warning; other errors ask whether to write it anyway. Then `dc edit` and `dc up`.
