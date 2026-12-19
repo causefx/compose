@@ -1,5 +1,6 @@
 # Changelog
 
+### 2.6.0 envs extract moves plain environment values from a service compose file into its .env, after showing the changes; dc docs TOPIC also works when DOCS.md has CRLF line endings
 ### 2.5.1 import offers random secrets, next free ports, and typed values for compose variables that have no value, and writes them to the service .env
 
 ### 2.5.0 import turns a pasted docker run command or compose file into a new service, with next free ports and keys in the service .env

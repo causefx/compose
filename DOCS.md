@@ -466,7 +466,17 @@ List `${VAR}` / `$VAR` names referenced in a service’s compose file as a table
 dc envs plex
 dc envs plex values
 dc envs plex fill
+dc envs plex extract
 ```
+
+`extract` finds values written straight into `environment:` (`CLAIM=abc` instead of `CLAIM=${PLEX_CLAIM}`), moves them to `$APPS/<service>/.env`, and puts the variable in the compose file. It first shows every line before and after and every key it will add, then asks (`[y/N]`, default no).
+
+- **Key names** — `FOLDER_<KEY>`, or `FOLDER_APP_<KEY>` when the file has several apps, like `import`. A name that already starts with that prefix is kept (`PLEX_CLAIM` in `plex` stays `PLEX_CLAIM`). A key that already holds the same value is reused; a name that is taken gets `_2`, `_3`, ….
+- **`PUID`, `PGID`, `TZ`** — become `${PUID}`, `${PGID}`, `${TZ}` when the project `.env` has the same value; a different value gets its own key.
+- **Not touched** — only `environment:` under an app is read, so ports, volumes, labels, and build args stay. Values that already use a variable, empty values, and pass-through names stay too. Anything it cannot move safely (one-line `{A: b}` lists, YAML anchors, values over several lines, unquoted numbers YAML rewrites such as `1.10`) is listed under “Left as is”.
+- **Check** — compares `docker compose config` before and after, and writes nothing if the result differs. Skipped with a note when Docker is not available or the file already fails that check.
+- **Backups** — both files are copied to `.backup/` in the service folder first.
+- **`env_file: .env`** — when an app loads the service `.env` this way, its container also gets the new keys; `extract` warns before asking.
 
 ### where
 

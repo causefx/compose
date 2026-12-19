@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.5.1
-### ChangeNotes: import offers random secrets, next free ports, and typed values for compose variables that have no value.
+VERSION=v2.6.0
+### ChangeNotes: envs extract moves plain environment values from a service compose file into its .env, after showing the changes; docs TOPIC also works when DOCS.md has CRLF line endings.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -163,7 +163,7 @@ move|sd|Move|||Move a service to another host
 receive|s|Receive|||Receive a service from another host
 edit|s|EditFile|||Edit service
 env|s|EditEnv|||Edit project or service env file
-envs|s|Envs||values fill|List or fill env vars for a service
+envs|s|Envs||values fill extract|List, fill, or extract env vars for a service
 where||Where|||Show where an env var is used
 unused||Unused|||List unused env vars and ask to remove
 tidy|j|TidyEnv||--undo|Organize the env file; --undo restores the backup
@@ -2790,8 +2790,381 @@ EnvsFill() {
     fi
 }
 
+# envs extract: plain values under environment: move to the service .env.
+# EX_LINES is the compose file, one element per line with its line ending, so
+# lines that are not rewritten stay byte for byte. EX_OLD and EX_NEW are the
+# rewritten lines, EX_KEYS and EX_VAL the keys to add, EX_LEFT what is skipped.
+EX_LINES=() EX_APP=() EX_OLD=() EX_NEW=() EX_KEYS=() EX_LEFT=() EX_ENVFILE=()
+EX_TMP=""
+declare -A EX_VAL=() EX_USED=()
+
+# ExtractYamlRetypes <raw value>: an unquoted map value that YAML reads as a
+# number, true/false, or date and may print differently (1.10 is 1.1, 010 is 8).
+ExtractYamlRetypes() {
+    local v="$1"
+    [[ "$v" =~ ^(0|-?[1-9][0-9]{0,17})$ ]] && return 1
+    [[ "$v" =~ ^-?(0|[1-9][0-9]{0,8})\.[0-9]{0,5}[1-9]$ ]] && return 1
+    [[ "$v" == true || "$v" == false ]] && return 1
+    [[ "${v,,}" == true || "${v,,}" == false ]] && return 0
+    [[ "$v" =~ ^[-+]?[0-9][0-9_]*$ ]] && return 0
+    [[ "$v" =~ ^[-+]?(\.[0-9]+|[0-9][0-9_]*\.?[0-9_]*)([eE][-+]?[0-9]+)?$ ]] && return 0
+    [[ "$v" =~ ^[-+]?0[xXoObB][0-9a-fA-F_]+$ || "${v,,}" =~ ^[-+]?\.(inf|nan)$ ]] && return 0
+    [[ "$v" =~ ^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt\ ].*)?$ ]]
+}
+
+# ExtractKey <env name> <value>: sets UKEY to the variable for that value. An
+# env file key that already holds the same value is used as is; a name that is
+# taken in any other way gets _2, _3, ...
+ExtractKey() {
+    local name="$1" val="$2" base n=2
+    case "$name" in
+        PUID|PGID|TZ)
+            if [[ -n "${ENV_MAP_SRC[$name]:-}" && "${ENV_VAL[$name]-}" == "$val" && "${SHELL_ENV[$name]-$val}" == "$val" ]]; then
+                UKEY="$name"
+                return 0
+            fi
+            ;;
+    esac
+    base="$(ImportEnvName "$name")"
+    [[ "$base" == "${A_PREFIX}_"* ]] || base="${A_PREFIX}_$base"
+    UKEY="$base"
+    while :; do
+        if [[ -z "${EX_VAL[$UKEY]+x}" ]]; then
+            if [[ -n "${ENV_MAP_SRC[$UKEY]:-}" ]]; then
+                [[ "${ENV_VAL[$UKEY]-}" == "$val" && "${SHELL_ENV[$UKEY]-$val}" == "$val" ]] && return 0
+            elif [[ -z "${SHELL_ENV[$UKEY]+x}" && -z "${EX_USED[$UKEY]+x}" ]]; then
+                break
+            fi
+        fi
+        UKEY="${base}_$n"
+        n=$((n + 1))
+    done
+    EX_KEYS+=("$UKEY")
+    EX_VAL["$UKEY"]="$val"
+}
+
+# ExtractEntry <line index> <line without its ending> <line ending> <multi 0|1>
+# One entry under environment:, as "- KEY=value" or "KEY: value".
+ExtractEntry() {
+    local i="$1" line="$2" eol="$3" multi="$4"
+    local style pre raw q="" tail name val literal new
+    local list_re='^([[:space:]]*-[[:space:]]+)(.*)$'
+    local map_re='^([[:space:]]*["'\'']?([A-Za-z_][A-Za-z0-9_.-]*)["'\'']?[[:space:]]*:)([[:space:]]+(.*))?$'
+    if [[ "$line" =~ $list_re ]]; then
+        style="list" pre="${BASH_REMATCH[1]}" raw="${BASH_REMATCH[2]}"
+    elif [[ "$line" =~ $map_re ]]; then
+        style="map" pre="${BASH_REMATCH[1]}" name="${BASH_REMATCH[2]}" raw="${BASH_REMATCH[4]}"
+    else
+        [[ "$line" =~ ^[[:space:]]*\<\<: ]] && EX_LEFT+=("$A_KEY: values merged from a YAML anchor (<<)")
+        return 0
+    fi
+    ImportScalar "$raw"
+    val="$SC"
+    [[ "$raw" == \"* || "$raw" == \'* ]] && q="${raw:0:1}"
+    if [[ -n "$q" ]]; then
+        tail="$SC_TAIL"
+    else
+        tail="${raw:${#SC}}"
+    fi
+    if [[ "$style" == "list" ]]; then
+        # "- KEY" alone passes the shell value through.
+        [[ "$val" == *=* ]] || return 0
+        name="${val%%=*}"
+        val="${val#*=}"
+        name="${name#[\"\']}"
+        if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+            EX_LEFT+=("$A_KEY: an entry with a name dc cannot read (line $((i + 1)))")
+            return 0
+        fi
+    fi
+    if [[ "$multi" -eq 1 ]]; then
+        EX_LEFT+=("$A_KEY: $name (value spans lines)")
+        return 0
+    fi
+    [[ -n "$val" ]] || return 0
+    [[ "$val" =~ ^\$([A-Za-z_][A-Za-z0-9_]*|\{[^{}]*\})$ ]] && return 0
+    literal="${val//\$\$/}"
+    if [[ "$literal" == *'$'* ]]; then
+        EX_LEFT+=("$A_KEY: $name (already uses a variable)")
+        return 0
+    fi
+    literal="${val//\$\$/\$}"
+    if [[ "$style" == "map" && -z "$q" ]]; then
+        case "$val" in
+            "~"|null|Null|NULL) return 0 ;;
+            [\&\*\!\|\>\[\{]*)
+                EX_LEFT+=("$A_KEY: $name (YAML anchor, tag, or block)")
+                return 0
+                ;;
+        esac
+        if ExtractYamlRetypes "$val"; then
+            EX_LEFT+=("$A_KEY: $name (YAML may read $val as another value; put quotes around it first)")
+            return 0
+        fi
+    fi
+    # Escapes ImportUnquote does not know, and values a .env line cannot hold.
+    if [[ "$q" == '"' && "${raw//\\[\\\"nt\/ ]/}" == *\\* ]] \
+        || [[ "$literal" == *$'\n'* || "$literal" == *\\ ]] \
+        || [[ "$literal" == *\'* && "$literal" =~ [\"\\\$] ]]; then
+        EX_LEFT+=("$A_KEY: $name (quotes or escapes a .env line cannot hold)")
+        return 0
+    fi
+    ExtractKey "$name" "$literal"
+    if [[ "$style" == "list" ]]; then
+        new="$pre$q$name=\${$UKEY}$q$tail"
+    else
+        new="$pre \"\${$UKEY}\"$tail"
+    fi
+    EX_APP+=("$A_KEY")
+    EX_OLD+=("${line#"${line%%[![:space:]]*}"}")
+    EX_NEW+=("${new#"${new%%[![:space:]]*}"}")
+    EX_LINES[i]="$new$eol"
+}
+
+# ExtractEnvFileLine <text>: note the app when env_file: loads the service .env.
+ExtractEnvFileLine() {
+    local word text="${1//[][,\{\}\"\']/ }"
+    local -a words=()
+    read -ra words <<<"$text"
+    for word in "${words[@]}"; do
+        [[ "$word" == \#* ]] && return 0
+        case "$word" in
+            .env|./.env|"\${APPS}/$folder/.env"|"\$APPS/$folder/.env"|"$APPS/$folder/.env")
+                [[ " ${EX_ENVFILE[*]} " == *" $A_KEY "* ]] || EX_ENVFILE+=("$A_KEY")
+                ;;
+        esac
+    done
+}
+
+# Read a compose file and fill the EX_ lists. Same indent reading as import;
+# only environment: directly under an app counts, never build args or labels.
+ExtractScan() {
+    local file="$1" line body eol trimmed indent kind name i j n next rest
+    local in_svc=0 svc_indent=-1 prop_indent=-1 item_indent=-1 prop="" multi
+    EX_APP=() EX_OLD=() EX_NEW=() EX_KEYS=() EX_LEFT=() EX_ENVFILE=()
+    EX_VAL=()
+    EX_USED=()
+    while IFS= read -r name; do
+        [[ -n "$name" ]] && EX_USED["$name"]=1
+    done < <(ComposeVarNames "$file")
+    IMPORT_APPS=()
+    IMPORT_HOSTNET=()
+    while IFS=$'\t' read -r kind name; do
+        [[ "$kind" == "app" ]] && IMPORT_APPS+=("$name")
+    done < <(ImportScanApps "$(<"$file")")
+    ImportResetApp
+    mapfile EX_LINES <"$file"
+    n=${#EX_LINES[@]}
+    for ((i = 0; i < n; i++)); do
+        line="${EX_LINES[i]}"
+        body="${line%$'\n'}"
+        body="${body%$'\r'}"
+        eol="${line:${#body}}"
+        trimmed="${body#"${body%%[! ]*}"}"
+        indent=$(( ${#body} - ${#trimmed} ))
+        [[ -z "${trimmed//[[:space:]]/}" || "$trimmed" == \#* ]] && continue
+        if (( indent == 0 )); then
+            in_svc=0
+            [[ "$trimmed" =~ ^services[[:space:]]*: ]] && in_svc=1
+            svc_indent=-1
+            prop=""
+            continue
+        fi
+        (( in_svc == 1 )) || continue
+        (( svc_indent < 0 )) && svc_indent=$indent
+        if (( indent <= svc_indent )); then
+            ImportStartApp "$body"
+            prop_indent=-1
+            prop=""
+            continue
+        fi
+        (( prop_indent < 0 )) && prop_indent=$indent
+        # A list may sit at the same indent as its key.
+        if (( indent < prop_indent )) || { (( indent == prop_indent )) && [[ "$trimmed" != "-" && "$trimmed" != "- "* ]]; }; then
+            prop="${trimmed%%:*}"
+            prop="${prop%"${prop##*[![:space:]]}"}"
+            prop="${prop//[\"\']/}"
+            rest="${trimmed#*:}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            item_indent=-1
+            case "$prop" in
+                environment)
+                    if [[ -n "$rest" && "$rest" != \#* && ! "$rest" =~ ^\&[^[:space:]]+[[:space:]]*(#.*)?$ ]]; then
+                        [[ "$rest" =~ ^(\{[[:space:]]*\}|\[[[:space:]]*\]) ]] \
+                            || EX_LEFT+=("$A_KEY: environment is a one-line list or a YAML alias")
+                        prop=""
+                    fi
+                    ;;
+                env_file) ExtractEnvFileLine "$rest" ;;
+            esac
+            continue
+        fi
+        if [[ "$prop" == "env_file" ]]; then
+            ExtractEnvFileLine "$trimmed"
+            continue
+        fi
+        [[ "$prop" == "environment" ]] || continue
+        (( item_indent < 0 )) && item_indent=$indent
+        (( indent == item_indent )) || continue
+        multi=0
+        for ((j = i + 1; j < n; j++)); do
+            next="${EX_LINES[j]%$'\n'}"
+            next="${next%$'\r'}"
+            rest="${next#"${next%%[! ]*}"}"
+            [[ -z "${rest//[[:space:]]/}" || "$rest" == \#* ]] && continue
+            (( ${#next} - ${#rest} > item_indent )) && multi=1
+            break
+        done
+        ExtractEntry "$i" "$body" "$eol" "$multi"
+    done
+}
+
+# ExtractRender <compose file> <service .env to use>: docker compose config as
+# if both files were already in the service folder.
+ExtractRender() {
+    local file="$1" env="$2" target="$APPS/$folder/.env" f
+    local -a args=(--project-directory "$APPS/$folder" --file "$file" --env-file "$envFile")
+    local -a files=()
+    mapfile -t files < <({ EnvFilesInDir "$APPS/$folder"; printf '%s\n' "$target"; } | LC_ALL=C sort -u)
+    for f in "${files[@]}"; do
+        [[ "$f" == "$target" ]] && f="$env"
+        [[ -f "$f" ]] && args+=(--env-file "$f")
+    done
+    "${DockerCmd[@]}" "${args[@]}" --profile '*' config </dev/null
+}
+
+# Compare what Compose reads before and after. Sets EX_SAME to 1 when equal, 0
+# when it could not be checked, and returns 1 when the change must not be made.
+ExtractVerify() {
+    local file="$1" target="$2" line
+    EX_SAME=0
+    if ! ( CheckDockerCompose ) >/dev/null 2>&1; then
+        Say info "Docker Compose not found here; skipped the compose check."
+        return 0
+    fi
+    CheckDockerCompose
+    if ! ExtractRender "$file" "$target" >"$EX_TMP/before" 2>/dev/null; then
+        Say warn "The compose file does not pass docker compose config as it is now, so the result was not checked."
+        Say info "dc config $folder"
+        return 0
+    fi
+    if ! ExtractRender "$EX_TMP/compose" "$EX_TMP/env" >"$EX_TMP/after" 2>"$EX_TMP/err"; then
+        Say bad "The new files do not pass docker compose config. Nothing written."
+        while IFS= read -r line; do
+            printf '     %s\n' "$line"
+        done <"$EX_TMP/err"
+        return 1
+    fi
+    if ! cmp -s "$EX_TMP/before" "$EX_TMP/after"; then
+        Say bad "Compose would read some values differently after this. Nothing written."
+        while IFS= read -r line; do
+            printf '     %s\n' "$line"
+        done < <(diff "$EX_TMP/before" "$EX_TMP/after" | grep '^[<>]')
+        return 1
+    fi
+    EX_SAME=1
+    Say ok "docker compose config: same result before and after"
+}
+
+# ExtractWrite <new content> <file>: back up, then write in place so owner and
+# mode stay. Puts the old content back when the write fails.
+ExtractWrite() {
+    local src="$1" dest="$2" backup=""
+    if [[ -f "$dest" ]]; then
+        if ! backup="$(BackupPathFor "$dest")" || ! cp -p -- "$dest" "$backup"; then
+            Say bad "Could not back up $dest. Left it unchanged."
+            return 1
+        fi
+        Say info "Backup: $backup"
+    fi
+    if ! cat -- "$src" >"$dest"; then
+        [[ -n "$backup" ]] && cat -- "$backup" >"$dest"
+        Say bad "Could not write $dest."
+        return 1
+    fi
+}
+
+EnvsExtract() {
+    local file="$1" target="$APPS/$folder/.env" base i key app="" answer eol=$'\n'
+    base="$(basename "$file")"
+    LoadEnvValuesForService "$file"
+    LoadEnvMap "$file"
+    ExtractScan "$file"
+
+    for ((i = 0; i < ${#EX_OLD[@]}; i++)); do
+        if [[ "$i" -eq 0 ]]; then
+            Say info "$folder/$base · ${#EX_OLD[@]} plain value(s)"
+        fi
+        if [[ "${EX_APP[i]}" != "$app" ]]; then
+            app="${EX_APP[i]}"
+            printf '    %b%s%b\n' "$c_bold" "$app" "$c_reset"
+        fi
+        printf '    %b- %b' "$c_red" "$c_reset"
+        printf '%s\n' "${EX_OLD[i]}"
+        printf '    %b+ %b' "$c_green" "$c_reset"
+        printf '%s\n' "${EX_NEW[i]}"
+    done
+    [[ ${#EX_OLD[@]} -gt 0 ]] && printf '\n'
+    if [[ ${#EX_LEFT[@]} -gt 0 ]]; then
+        Say warn "Left as is:"
+        printf '    %s\n' "${EX_LEFT[@]}"
+        printf '\n'
+    fi
+    if [[ ${#EX_OLD[@]} -eq 0 ]]; then
+        Say ok "No plain environment values to move in $folder."
+        return 0
+    fi
+    if [[ ${#EX_KEYS[@]} -gt 0 ]]; then
+        Say info "Add to $folder/.env"
+        for key in "${EX_KEYS[@]}"; do
+            printf '    %b%s%b=%s\n' "$c_teal" "$key" "$c_reset" "$(ImportEnvFileValue "${EX_VAL[$key]}")"
+        done
+        printf '\n'
+    fi
+
+    EX_TMP="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$EX_TMP"' EXIT
+    printf '%s' "${EX_LINES[@]}" >"$EX_TMP/compose" || exit 1
+    if [[ -f "$target" ]]; then
+        cat -- "$target" >"$EX_TMP/env" || exit 1
+        grep -q $'\r$' "$target" && eol=$'\r\n'
+        [[ -s "$target" && -n "$(tail -c 1 "$target")" ]] && printf '%s' "$eol" >>"$EX_TMP/env"
+    else
+        printf '# %s service env\n' "$folder" >"$EX_TMP/env" || exit 1
+    fi
+    if [[ ${#EX_KEYS[@]} -gt 0 ]]; then
+        {
+            printf '%s# moved from %s by dc envs extract%s' "$eol" "$base" "$eol"
+            for key in "${EX_KEYS[@]}"; do
+                printf '%s=%s%s' "$key" "$(ImportEnvFileValue "${EX_VAL[$key]}")" "$eol"
+            done
+        } >>"$EX_TMP/env" || exit 1
+    fi
+    ExtractVerify "$file" "$target" || exit 1
+    if [[ ${#EX_KEYS[@]} -gt 0 && ${#EX_ENVFILE[@]} -gt 0 ]]; then
+        EX_SAME=0
+        Say warn "env_file loads $folder/.env into: ${EX_ENVFILE[*]}"
+        Say warn "Those containers also get the new keys, and dc up recreates them."
+    fi
+
+    answer="$(Ask "Change ${#EX_OLD[@]} line(s) in $base and add ${#EX_KEYS[@]} key(s) to $folder/.env? [y/N]")"
+    if [[ "$answer" != [yY] ]]; then
+        Say info "Left $folder unchanged."
+        return 0
+    fi
+    # .env first: an extra key is harmless, a compose file without its keys is not.
+    if [[ ${#EX_KEYS[@]} -gt 0 ]]; then
+        ExtractWrite "$EX_TMP/env" "$target" || exit 1
+        Say ok "Added ${#EX_KEYS[@]} key(s) to $target"
+    fi
+    ExtractWrite "$EX_TMP/compose" "$file" || exit 1
+    Say ok "Changed ${#EX_OLD[@]} line(s) in $file"
+    [[ "$EX_SAME" -eq 1 ]] && Say info "Running containers do not need a restart."
+    Say info "dc envs $folder values"
+}
+
 Envs() {
-    local file show_values=0 do_fill=0 arg name width from_w=7 source value src_color val_color rank
+    local file show_values=0 do_fill=0 do_extract=0 arg name width from_w=7 source value src_color val_color rank
     local -a names=() rows=()
     local missing=0
 
@@ -2800,17 +3173,19 @@ Envs() {
         case "$arg" in
             values|--values|-v) show_values=1 ;;
             fill|--fill) do_fill=1 ;;
+            extract|--extract) do_extract=1 ;;
             *)
                 Say bad "Unknown argument: $arg"
                 Say info "dc envs plex"
                 Say info "dc envs plex values"
                 Say info "dc envs plex fill"
+                Say info "dc envs plex extract"
                 exit 1
                 ;;
         esac
     done
-    if [[ "$show_values" -eq 1 && "$do_fill" -eq 1 ]]; then
-        Say bad "Use values or fill, not both."
+    if (( show_values + do_fill + do_extract > 1 )); then
+        Say bad "Use one of values, fill, or extract."
         exit 1
     fi
     if ! ValidServiceName "${folder:-}"; then
@@ -2818,12 +3193,17 @@ Envs() {
         Say info "dc envs plex"
         Say info "dc envs plex values"
         Say info "dc envs plex fill"
+        Say info "dc envs plex extract"
         exit 1
     fi
     RequireComposeFile "$APPS/$folder"
     file="$SVC_COMPOSE"
     if [[ "$do_fill" -eq 1 ]]; then
         EnvsFill "$file"
+        return 0
+    fi
+    if [[ "$do_extract" -eq 1 ]]; then
+        EnvsExtract "$file"
         return 0
     fi
     while IFS= read -r name; do
@@ -8525,13 +8905,14 @@ DocsTopics() {
     [[ -f "$file" ]] || return 0
     while IFS= read -r topic; do
         [[ -n "$topic" ]] && printf '%s\n' "$topic"
-    done < <(grep -E '^### [a-z0-9]+$' "$file" | sed 's/^### //')
+    done < <(tr -d '\r' <"$file" | grep -E '^### [a-z0-9]+$' | sed 's/^### //')
 }
 
 DocsShowSection() {
     local file="$1" topic="$2"
     local line in=0 found=0
     while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
         if [[ "$line" == "### $topic" ]]; then
             in=1
             found=1
