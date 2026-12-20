@@ -1,5 +1,6 @@
 # Changelog
 
+### 2.7.0 listings print as boxed tables with a footer line and the next command; up all and images --pull show one row per service or image; a mistyped action suggests the nearest name; nextport prints only the number when piped
 ### 2.6.0 envs extract moves plain environment values from a service compose file into its .env, after showing the changes; dc docs TOPIC also works when DOCS.md has CRLF line endings
 ### 2.5.1 import offers random secrets, next free ports, and typed values for compose variables that have no value, and writes them to the service .env
 

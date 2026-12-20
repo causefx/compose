@@ -1,6 +1,6 @@
 #!/bin/bash
-VERSION=v2.6.0
-### ChangeNotes: envs extract moves plain environment values from a service compose file into its .env, after showing the changes; docs TOPIC also works when DOCS.md has CRLF line endings.
+VERSION=v2.7.0
+### ChangeNotes: Listings print as boxed tables with a footer line and the next command; up all and images --pull show one row per service or image; a mistyped action suggests the nearest name; nextport prints only the number when piped.
 set -o pipefail
 GITHUB="https://github.com/causefx/compose"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/causefx/compose/main"
@@ -57,6 +57,11 @@ Say() {
         bad) color="$c_red"; mark="✘" ;;
         baderr) color="$c_red"; mark="✘"; stream=2 ;;
         info) color="$c_teal"; mark="·" ;;
+        next)
+            # A command to run next: the same arrow and color as under a table.
+            printf "  %b→%b  %b%s%b\n" "$c_dim" "$c_reset" "$c_teal" "$*" "$c_reset"
+            return 0
+            ;;
     esac
     # Many failures print ✘ and return 0; a scheduled run's ■ line counts them.
     [[ "$kind" == bad* ]] && RUN_ERRORS=$((${RUN_ERRORS:-0} + 1))
@@ -91,16 +96,6 @@ Ask() {
     printf '%s' "$reply"
 }
 
-# Sets STATUS_COLOR for a container status (no subshell).
-StatusColor() {
-    STATUS_COLOR="$c_dim"
-    case "${1,,}" in
-        *unhealthy*|*restarting*|*paused*|*created*) STATUS_COLOR="$c_yellow" ;;
-        up\ *|*running*|*healthy*) STATUS_COLOR="$c_green" ;;
-        *exited*|*stopped*|*dead*) STATUS_COLOR="$c_red" ;;
-    esac
-}
-
 ColumnWidth() {
     local max="$1"
     shift
@@ -111,6 +106,264 @@ ColumnWidth() {
         fi
     done
     printf '%s' "$max"
+}
+
+### Boxed tables
+# Table cells and panel lines are printed with %s, so text from env files, logs,
+# and image names is never read as a printf escape. These are the colors above
+# as real escape bytes, for use inside a cell.
+printf -v e_red '%b' "$c_red"
+printf -v e_green '%b' "$c_green"
+printf -v e_yellow '%b' "$c_yellow"
+printf -v e_teal '%b' "$c_teal"
+printf -v e_dim '%b' "$c_dim"
+printf -v e_bold '%b' "$c_bold"
+printf -v e_reset '%b' "$c_reset"
+
+# Sets VIS_LEN to the columns $1 takes on screen: color codes take none, and a
+# multi-byte character takes one in any locale (cron often runs with LANG unset).
+VisLen() {
+    local s="$1"
+    while [[ "$s" == *$'\e['*m* ]]; do
+        s="${s%%$'\e['*}${s#*$'\e['*m}"
+    done
+    local LC_ALL=C
+    s="${s//[$'\x80'-$'\xbf']/}"
+    VIS_LEN=${#s}
+}
+
+# Sets VIS_CUT to $1 cut to $2 columns, ending in … when text was dropped.
+VisCut() {
+    local s="$1" max="$2" out="" n=0 i=0 ch len rest code
+    VisLen "$s"
+    if (( VIS_LEN <= max )); then
+        VIS_CUT="$s"
+        return 0
+    fi
+    (( max < 2 )) && max=2
+    local LC_ALL=C
+    len=${#s}
+    while (( i < len )); do
+        ch="${s:i:1}"
+        if [[ "$ch" == $'\e' ]]; then
+            rest="${s:i}"
+            code="${rest%%m*}m"
+            out+="$code"
+            i=$((i + ${#code}))
+            continue
+        fi
+        if [[ "$ch" != [$'\x80'-$'\xbf'] ]]; then
+            (( n >= max - 1 )) && break
+            n=$((n + 1))
+        fi
+        out+="$ch"
+        i=$((i + 1))
+    done
+    VIS_CUT="${out}…${e_reset}"
+}
+
+# Sets TERM_COLS to the width tables may use, or 0 for no limit. Output that is
+# not a terminal (a pipe, a schedule log) is never cut. COMPOSE_COLUMNS overrides.
+TermWidth() {
+    local cols="${COMPOSE_COLUMNS:-}"
+    TERM_COLS=0
+    if [[ "$cols" =~ ^[0-9]+$ ]]; then
+        TERM_COLS="$cols"
+        return 0
+    fi
+    [[ -t 1 ]] || return 0
+    cols="${COLUMNS:-}"
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols="$(tput cols 2>/dev/null || true)"
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+    # Leave the last column free: some terminals wrap a line that fills it.
+    (( cols > 20 )) && cols=$((cols - 1))
+    TERM_COLS="$cols"
+}
+
+# Sets FILL to $2 repeated $1 times.
+Fill() {
+    FILL=""
+    (( $1 > 0 )) || return 0
+    printf -v FILL '%*s' "$1" ''
+    FILL="${FILL// /$2}"
+}
+
+# A boxed grid. Cells may carry e_* colors; put the row mark in the first cell.
+#   TableNew <aligns> <header>...   one l or r per column
+#   TableRow <cell>...
+#   TableRule                       a line between groups of rows
+#   TableEnd                        prints it, shrinking the widest column to fit
+TableNew() {
+    TBL_ALIGN="$1"
+    shift
+    TBL_N=${#TBL_ALIGN}
+    TBL_HEAD=("$@")
+    TBL_CELLS=()
+    TBL_KIND=()
+}
+
+TableRow() {
+    local i
+    for ((i = 1; i <= TBL_N; i++)); do
+        TBL_CELLS+=("${!i:-}")
+    done
+    TBL_KIND+=(row)
+}
+
+TableRule() {
+    [[ ${#TBL_KIND[@]} -gt 0 && "${TBL_KIND[-1]}" != rule ]] && TBL_KIND+=(rule)
+    return 0
+}
+
+# TableLine <left> <middle> <right>: one horizontal border, using TBL_W.
+TableLine() {
+    local i line="$1"
+    for ((i = 0; i < TBL_N; i++)); do
+        Fill $((TBL_W[i] + 2)) "─"
+        line+="$FILL"
+        (( i < TBL_N - 1 )) && line+="$2"
+    done
+    printf '  %s%s%s\n' "$e_dim" "${line}$3" "$e_reset"
+}
+
+# TableCells <bold 0|1> <cell>...: one row of cells between borders.
+TableCells() {
+    local bold="$1" i cell line=""
+    shift
+    for ((i = 0; i < TBL_N; i++)); do
+        cell="${1:-}"
+        shift || true
+        VisCut "$cell" "${TBL_W[i]}"
+        cell="$VIS_CUT"
+        VisLen "$cell"
+        Fill $((TBL_W[i] - VIS_LEN)) " "
+        [[ "$bold" -eq 1 ]] && cell="${e_bold}${cell}${e_reset}"
+        if [[ "${TBL_ALIGN:i:1}" == r ]]; then
+            cell="${FILL}${cell}"
+        else
+            cell="${cell}${FILL}"
+        fi
+        line+="${e_dim}│${e_reset} ${cell} "
+    done
+    printf '  %s%s│%s\n' "$line" "$e_dim" "$e_reset"
+}
+
+TableEnd() {
+    local i k total widest
+    TBL_W=()
+    for ((i = 0; i < TBL_N; i++)); do
+        VisLen "${TBL_HEAD[i]:-}"
+        TBL_W[i]=$VIS_LEN
+    done
+    for ((k = 0; k < ${#TBL_CELLS[@]}; k++)); do
+        VisLen "${TBL_CELLS[k]}"
+        i=$((k % TBL_N))
+        (( VIS_LEN > TBL_W[i] )) && TBL_W[i]=$VIS_LEN
+    done
+    TermWidth
+    if (( TERM_COLS > 0 )); then
+        total=$((3 + 3 * TBL_N))
+        for ((i = 0; i < TBL_N; i++)); do
+            total=$((total + TBL_W[i]))
+        done
+        while (( total > TERM_COLS )); do
+            widest=0
+            for ((i = 1; i < TBL_N; i++)); do
+                (( TBL_W[i] > TBL_W[widest] )) && widest=$i
+            done
+            (( TBL_W[widest] <= 8 )) && break
+            TBL_W[widest]=$((TBL_W[widest] - 1))
+            total=$((total - 1))
+        done
+    fi
+    TableLine "╭" "┬" "╮"
+    TableCells 1 "${TBL_HEAD[@]}"
+    TableLine "├" "┼" "┤"
+    k=0
+    for i in "${TBL_KIND[@]}"; do
+        if [[ "$i" == rule ]]; then
+            TableLine "├" "┼" "┤"
+            continue
+        fi
+        TableCells 0 "${TBL_CELLS[@]:k:TBL_N}"
+        k=$((k + TBL_N))
+    done
+    TableLine "╰" "┴" "╯"
+}
+
+# The same grid printed one row at a time while work runs, so the widths are
+# given up front and a long cell is cut to its column.
+#   TableLiveOpen <aligns> <width>... -- <header>...
+#   TableLiveRow <cell>...
+#   TableLiveClose
+TableLiveOpen() {
+    TBL_ALIGN="$1"
+    shift
+    TBL_N=${#TBL_ALIGN}
+    TBL_W=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        TBL_W+=("$1")
+        shift
+    done
+    shift
+    TBL_LIVE=1
+    TableLine "╭" "┬" "╮"
+    TableCells 1 "$@"
+    TableLine "├" "┼" "┤"
+}
+
+TableLiveRow() {
+    TableCells 0 "$@"
+}
+
+TableLiveClose() {
+    [[ "${TBL_LIVE:-0}" -eq 1 ]] || return 0
+    TBL_LIVE=0
+    TableLine "╰" "┴" "╯"
+}
+
+# Panel <color> <title> <line>...: a box with its title in the top border, for
+# text that is not a table (log lines, an error, a group of help entries).
+# PANEL_MIN sets a least inner width so stacked panels line up.
+Panel() {
+    local color="$1" title="$2" line width
+    shift 2
+    VisLen "$title"
+    width=$((VIS_LEN + 2))
+    (( ${PANEL_MIN:-0} > width )) && width=$PANEL_MIN
+    for line in "$@"; do
+        VisLen "$line"
+        (( VIS_LEN > width )) && width=$VIS_LEN
+    done
+    TermWidth
+    if (( TERM_COLS > 0 && width + 6 > TERM_COLS )); then
+        width=$((TERM_COLS - 6))
+        (( width < 20 )) && width=20
+    fi
+    VisCut "$title" $((width - 2))
+    title="$VIS_CUT"
+    VisLen "$title"
+    Fill $((width - VIS_LEN - 1)) "─"
+    printf '  %s╭─%s %s %s%s╮%s\n' "$color" "$e_reset" "$title" "$color" "$FILL" "$e_reset"
+    for line in "$@"; do
+        VisCut "$line" "$width"
+        line="$VIS_CUT"
+        VisLen "$line"
+        Fill $((width - VIS_LEN)) " "
+        printf '  %s│%s %s%s %s│%s\n' "$color" "$e_reset" "$line" "$FILL" "$color" "$e_reset"
+    done
+    Fill $((width + 2)) "─"
+    printf '  %s╰%s╯%s\n' "$color" "$FILL" "$e_reset"
+}
+
+# Foot <text>: a line under a table, flush with its left border.
+Foot() {
+    printf '  %s%s\n' "$*" "$e_reset"
+}
+
+# Sets NEXT_TEXT to "→ command", for the end of a Foot line or a line of its own.
+NextCmd() {
+    NEXT_TEXT="${e_dim}→${e_reset} ${e_teal}$*${e_reset}"
 }
 
 # Add an action here. Help, dispatch, scheduling, and dc.bash read this list.
@@ -226,32 +479,100 @@ ActionsWithFlag() {
 }
 
 Help() {
-    local line name flags fn args opts desc group shown
-    local first=1
-    Banner "help"
-    printf "  %bcompose.sh -a <action> [-s service] [-- extra args]%b\n" "$c_dim" "$c_reset"
-    printf "  %b-e <file>%b   env file, default %s\n" "$c_dim" "$c_reset" "$SCRIPT_WORKING_DIR/.env"
-    printf "  %bexample%b     compose.sh -a logs -s plex -- --tail 100\n" "$c_dim" "$c_reset"
-    printf "  %bexample%b     compose.sh -a move -s plex -- root@other-host\n" "$c_dim" "$c_reset"
-    printf "  %bexample%b     compose.sh -a host -- add root@other-host\n" "$c_dim" "$c_reset"
-    printf "  %bexample%b     compose.sh -a schedule -- add images --pull 0 4 '*' '*' '*'\n" "$c_dim" "$c_reset"
-    printf "  %bexample%b     compose.sh -a docs -- images\n" "$c_dim" "$c_reset"
-    Banner "actions"
+    local line name flags fn args opts desc entry i
+    local -a titles=() bodies=() lines=()
+    local width=0
+
+    printf "\n"
+    Foot "${e_bold}dc${e_reset} <action> [service] [args]"
+    Foot "${e_dim}compose.sh -a <action> [-s service] [-e env file] [-- args]${e_reset}"
+    printf "\n"
+    Foot "${e_dim}dc logs plex --tail 100${e_reset}"
+    Foot "${e_dim}dc move plex root@other-host${e_reset}"
+    Foot "${e_dim}dc host add root@other-host${e_reset}"
+    Foot "${e_dim}dc schedule add images --pull 0 4 '*' '*' '*'${e_reset}"
+    Foot "${e_dim}dc docs images${e_reset}"
+    printf "\n"
+    # One panel per group, all as wide as the longest entry.
     while IFS= read -r line; do
         if [[ "$line" == "# @group "* ]]; then
-            group="${line#\# @group }"
-            [[ "$first" -eq 0 ]] && printf "\n"
-            first=0
-            printf "  %b%s%b\n" "$c_dim" "${group^^}" "$c_reset"
+            line="${line#\# @group }"
+            titles+=("${line^}")
+            bodies+=("")
             continue
         fi
-        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ -z "$line" || "$line" == \#* || ${#titles[@]} -eq 0 ]] && continue
         IFS='|' read -r name flags fn args opts desc <<< "$line"
         [[ "$flags" == *h* ]] && continue
-        shown=""
-        [[ -n "$opts" ]] && shown="  [${opts// /|}]"
-        printf "  %b%-10s%b  %s%b%s%b\n" "$c_teal" "$name" "$c_reset" "$desc" "$c_dim" "$shown" "$c_reset"
+        printf -v entry '%s%-10s%s  %s' "$e_teal" "$name" "$e_reset" "$desc"
+        [[ -n "$opts" ]] && entry+="  ${e_dim}[${opts// /|}]${e_reset}"
+        VisLen "$entry"
+        (( VIS_LEN > width )) && width=$VIS_LEN
+        bodies[-1]+="${entry}"$'\n'
     done < <(ActionSpec)
+    PANEL_MIN="$width"
+    for i in "${!titles[@]}"; do
+        lines=()
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && lines+=("$line")
+        done <<< "${bodies[$i]}"
+        [[ ${#lines[@]} -gt 0 ]] || continue
+        Panel "$e_dim" "${e_bold}${titles[$i]}${e_reset}" "${lines[@]}"
+    done
+    PANEL_MIN=0
+}
+
+# Sets EDIT_DIST to the number of single-letter edits between $1 and $2.
+EditDistance() {
+    local a="$1" b="$2" i j cost
+    local -a prev=() cur=()
+    for ((j = 0; j <= ${#b}; j++)); do
+        prev[j]=$j
+    done
+    for ((i = 1; i <= ${#a}; i++)); do
+        cur=("$i")
+        for ((j = 1; j <= ${#b}; j++)); do
+            cost=1
+            [[ "${a:i-1:1}" == "${b:j-1:1}" ]] && cost=0
+            cur[j]=$((prev[j-1] + cost))
+            (( prev[j] + 1 < cur[j] )) && cur[j]=$((prev[j] + 1))
+            (( cur[j-1] + 1 < cur[j] )) && cur[j]=$((cur[j-1] + 1))
+        done
+        prev=("${cur[@]}")
+    done
+    EDIT_DIST="${prev[${#b}]}"
+}
+
+# Prints the visible action closest to $1, when one is within two edits.
+NearestAction() {
+    local want="${1,,}" name flags best="" best_dist=3
+    while IFS='|' read -r name flags _; do
+        [[ "$flags" == *h* ]] && continue
+        EditDistance "$want" "$name"
+        if (( EDIT_DIST < best_dist )); then
+            best_dist=$EDIT_DIST
+            best="$name"
+        fi
+    done < <(EachAction)
+    [[ -n "$best" ]] && printf '%s' "$best"
+}
+
+# Shown when no action is given: the everyday actions and where to find the rest.
+ShortHelp() {
+    local -a left=(list ps issue images) right=(up down logs edit)
+    local i left_desc
+    printf "\n"
+    Foot "${e_bold}dc${e_reset} <action> [service] [args]"
+    TableNew "llll" "Action" "What it does" "Action" "What it does"
+    for i in "${!left[@]}"; do
+        ActionLookup "${left[$i]}" || continue
+        left_desc="$ACT_DESC"
+        ActionLookup "${right[$i]}" || continue
+        TableRow "${e_teal}${left[$i]}${e_reset}" "$left_desc" "${e_teal}${right[$i]}${e_reset}" "$ACT_DESC"
+    done
+    TableEnd
+    NextCmd "dc help"
+    Foot "$NEXT_TEXT  ${e_dim}every action${e_reset}"
 }
 
 while getopts "ha:f:s:e:" options; do
@@ -421,19 +742,28 @@ CheckFolderSuppliedNoExit() {
 
 # Action Functions
 CheckAction() {
-    local renamed
+    local renamed nearest
     if [[ -z "${action:-}" ]]; then
-        Say bad "Invalid option. Run compose.sh -h for available actions."
+        ShortHelp
         exit 1
     fi
     if ! ActionLookup "$action"; then
         if renamed="$(ActionRenamed "$action")"; then
             Say bad "$action is now $renamed."
-            Say info "dc $renamed"
+            Say next "dc $renamed"
             exit 1
         fi
-        Say bad "Invalid option. Run compose.sh -h for available actions."
-        Help
+        printf "\n"
+        nearest="$(NearestAction "$action")"
+        if [[ -n "$nearest" ]]; then
+            Panel "$e_red" "${e_red}✘ Unknown action${e_reset}" \
+                "${e_bold}${action}${e_reset} is not an action. Did you mean ${e_teal}${nearest}${e_reset}?"
+        else
+            Panel "$e_red" "${e_red}✘ Unknown action${e_reset}" "${e_bold}${action}${e_reset} is not an action."
+        fi
+        RUN_ERRORS=$((${RUN_ERRORS:-0} + 1))
+        NextCmd "dc help"
+        Foot "$NEXT_TEXT"
         exit 1
     fi
     if ! declare -F "$ACT_FN" >/dev/null; then
@@ -455,7 +785,14 @@ CheckAction() {
 }
 
 RunCompose() {
-    Banner "$action"
+    # A batch over every service prints its own table; one service gets the banner.
+    local batch=0
+    if [[ -z "${folder:-}" || "$folder" == "all" ]]; then
+        case "${1:-}" in
+            up|start|stop|restart|pause|unpause|down) batch=1 ;;
+        esac
+    fi
+    [[ "$batch" -eq 1 ]] || Banner "$action"
     RunServices "$folder" "$@" "${EXTRA_ARGS[@]}"
 }
 
@@ -473,9 +810,9 @@ UpdateScript() {
                 ;;
             *)
                 Say bad "Update takes --check or --force."
-                Say info "dc update"
-                Say info "dc update --check"
-                Say info "dc update --force"
+                Say next "dc update"
+                Say next "dc update --check"
+                Say next "dc update --force"
                 exit 1
                 ;;
         esac
@@ -546,7 +883,7 @@ CheckVersion() {
             return
             ;;
         check)
-            Say info "dc update"
+            Say next "dc update"
             return 0
             ;;
     esac
@@ -730,10 +1067,40 @@ HasServiceEnv() {
     return "$rc"
 }
 
+# Reads a compose ls status such as "restarting(1), running(2)" and sets
+# HEALTH_KIND (ok, degraded, down, none), HEALTH_UP ("2/3"), and HEALTH_REST
+# ("1 restarting": every state that is not running).
+ServiceHealth() {
+    local status="$1" part word n run=0 total=0
+    local -a parts=()
+    HEALTH_KIND=none HEALTH_UP="-" HEALTH_REST=""
+    IFS=',' read -r -a parts <<< "$status"
+    for part in "${parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        [[ "$part" =~ ^([a-z]+)\(([0-9]+)\)$ ]] || continue
+        word="${BASH_REMATCH[1]}"
+        n="${BASH_REMATCH[2]}"
+        total=$((total + n))
+        if [[ "$word" == running ]]; then
+            run=$((run + n))
+        else
+            HEALTH_REST+="${HEALTH_REST:+, }$n $word"
+        fi
+    done
+    (( total > 0 )) || return 0
+    HEALTH_UP="$run/$total"
+    if (( run == total )); then
+        HEALTH_KIND=ok
+    elif (( run == 0 )); then
+        HEALTH_KIND=down
+    else
+        HEALTH_KIND=degraded
+    fi
+}
+
 List() {
-    local dir path status env_label env_color width row kind prev="" mark mark_color off
+    local dir path status env_label env_cell row kind off notes attention=0 foot
     local -a names=() en_rows=() dis_rows=() ar_rows=()
-    Banner "list"
     LoadProjectStatus
     while IFS= read -r dir; do
         path="${dir%/}"
@@ -766,34 +1133,53 @@ List() {
         Say info "No services."
         return
     fi
-    width="$(ColumnWidth 7 "${names[@]}")"
-    printf "%b     %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-        "$width" "service" \
-        3 "env" \
-        "containers" "$c_reset"
-    for row in "${en_rows[@]}" "${dis_rows[@]}" "${ar_rows[@]}"; do
-        IFS='|' read -r kind path env_label status off <<<"$row"
-        [[ -n "$prev" && "$kind" != "$prev" ]] && printf "\n  %b%s%b\n" "$c_dim" "$kind" "$c_reset"
-        prev="$kind"
-        case "$kind" in
-            enabled) mark="✔"; mark_color="$c_green"; StatusColor "$status" ;;
-            disabled) mark="✘"; mark_color="$c_red"; StatusColor "$status" ;;
-            *) mark="▢"; mark_color="$c_dim"; STATUS_COLOR="$c_dim" ;;
-        esac
-        env_color="$c_dim"
-        [[ "$env_label" == "yes" ]] && env_color="$c_teal"
-        printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %b%s%b" \
-            "$mark_color" "$mark" "$c_reset" \
-            "$width" "$path" \
-            "$c_dim" "$c_reset" \
-            "$env_color" 3 "$env_label" "$c_reset" \
-            "$c_dim" "$c_reset" \
-            "$STATUS_COLOR" "$status" "$c_reset"
-        [[ -n "$off" ]] && printf "  %b· off: %s%b" "$c_dim" "${off// /, }" "$c_reset"
-        printf "\n"
-    done
     printf "\n"
-    Say info "${#en_rows[@]} enabled · ${#dis_rows[@]} disabled · ${#ar_rows[@]} archived"
+    TableNew "llrll" "Service" "Status" "Up" "Env" "Notes"
+    for row in "${en_rows[@]}"; do
+        IFS='|' read -r kind path env_label status off <<<"$row"
+        env_cell="${e_dim}-${e_reset}"
+        [[ "$env_label" == "yes" ]] && env_cell="yes"
+        notes=""
+        [[ -n "$off" ]] && notes="${e_dim}off: ${off// /, }${e_reset}"
+        ServiceHealth "$status"
+        case "$HEALTH_KIND" in
+            ok)
+                TableRow "${e_green}✔${e_reset} $path" "${e_green}running${e_reset}" "$HEALTH_UP" "$env_cell" "$notes"
+                ;;
+            degraded)
+                attention=$((attention + 1))
+                TableRow "${e_yellow}!${e_reset} $path" "${e_yellow}degraded${e_reset}" "$HEALTH_UP" "$env_cell" \
+                    "${e_yellow}${HEALTH_REST}${e_reset}${notes:+ $notes}"
+                ;;
+            down)
+                attention=$((attention + 1))
+                TableRow "${e_red}✘${e_reset} $path" "${e_red}down${e_reset}" "$HEALTH_UP" "$env_cell" \
+                    "${e_red}${HEALTH_REST}${e_reset}${notes:+ $notes}"
+                ;;
+            *)
+                TableRow "${e_teal}·${e_reset} $path" "${e_dim}no container${e_reset}" "${e_dim}-${e_reset}" "$env_cell" "$notes"
+                ;;
+        esac
+    done
+    [[ ${#dis_rows[@]} -gt 0 || ${#ar_rows[@]} -gt 0 ]] && TableRule
+    for row in "${dis_rows[@]}"; do
+        IFS='|' read -r kind path env_label status off <<<"$row"
+        # A disabled service should have no containers; say so when it does.
+        notes=""
+        [[ "$status" != "no container" ]] && notes="${e_yellow}still has containers: ${status}${e_reset}"
+        TableRow "${e_dim}○ ${path}${e_reset}" "${e_dim}disabled${e_reset}" "${e_dim}-${e_reset}" "${e_dim}${env_label}${e_reset}" "$notes"
+    done
+    for row in "${ar_rows[@]}"; do
+        IFS='|' read -r kind path env_label status off <<<"$row"
+        TableRow "${e_dim}▢ ${path}${e_reset}" "${e_dim}archived${e_reset}" "${e_dim}-${e_reset}" "${e_dim}${env_label}${e_reset}" ""
+    done
+    TableEnd
+    foot="${#en_rows[@]} enabled · ${#dis_rows[@]} disabled · ${#ar_rows[@]} archived"
+    if [[ "$attention" -gt 0 ]]; then
+        NextCmd "dc issue"
+        foot+="    ${e_yellow}${attention} need attention${e_reset} $NEXT_TEXT"
+    fi
+    Foot "$foot"
 }
 
 # Toggle <enable|disable>: the whole service, or one app when an app name
@@ -803,7 +1189,7 @@ Toggle() {
     if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
         if [[ ${#EXTRA_ARGS[@]} -gt 1 ]]; then
             Say bad "Give one app at a time."
-            Say info "dc $action ${folder:-<service>} ${EXTRA_ARGS[0]}"
+            Say next "dc $action ${folder:-<service>} ${EXTRA_ARGS[0]}"
             exit 1
         fi
         ToggleApp "$action" "${folder:-}" "${EXTRA_ARGS[0]}"
@@ -816,11 +1202,6 @@ ToggleService() {
     local action="$1"
     local folder="${2:-$folder}"
     local fileName newFileName removeAnswer off
-    if [[ "$action" == "enable" ]]; then
-        Say ok "Enabling $folder"
-    else
-        Say warn "Disabling $folder"
-    fi
     CheckFolderSupplied "$folder"
     if ! ValidServiceName "$folder"; then
         Say bad "Invalid service name."
@@ -847,7 +1228,7 @@ ToggleService() {
                 Say bad "Could not stop $folder. Left it enabled."
                 exit 1
             fi
-            Say ok "Service removed."
+            Say ok "$folder stopped and removed"
         fi
         if ! mv -- "$APPS/$folder/$fileName" "$APPS/$folder/$newFileName"; then
             Say bad "Could not rename the compose file."
@@ -855,14 +1236,15 @@ ToggleService() {
         fi
     fi
     if [[ "$action" == "enable" ]]; then
-        Say ok "Service enabled."
+        Say ok "$folder enabled"
         off="$(DisabledApps "$APPS/$folder/$COMPOSE_FILE" | tr '\n' ' ')"
         if [[ -n "$off" ]]; then
             Say info "Apps still off: ${off% }"
-            Say info "dc enable $folder ${off%% *}"
+            Say next "dc enable $folder ${off%% *}"
         fi
+        Say next "dc up $folder"
     else
-        Say warn "Service disabled."
+        Say ok "$folder disabled"
     fi
 }
 
@@ -891,24 +1273,16 @@ ListArchived() {
         Say info "Archive root: $(ArchiveDir)"
         return 0
     fi
-    width="$(ColumnWidth 7 "${names[@]}")"
-    printf "%b  %-*s  │  %s%b\n" "$c_dim" "$width" "service" "env" "$c_reset"
-    for i in "${!names[@]}"; do
-        if [[ "${envs[$i]}" == "yes" ]]; then
-            env_label="yes"
-            env_color="$c_teal"
-        else
-            env_label="-"
-            env_color="$c_dim"
-        fi
-        printf "  %b%s%b  %-*s  %b│%b  %b%s%b\n" \
-            "$c_dim" "▢" "$c_reset" \
-            "$width" "${names[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$env_color" "$env_label" "$c_reset"
-    done
     printf "\n"
-    Say info "${#names[@]} archived · $(ArchiveDir)"
+    TableNew "ll" "Service" "Env"
+    for i in "${!names[@]}"; do
+        env_label="${e_dim}-${e_reset}"
+        [[ "${envs[$i]}" == "yes" ]] && env_label="yes"
+        TableRow "${e_dim}▢${e_reset} ${names[$i]}" "$env_label"
+    done
+    TableEnd
+    NextCmd "dc unarchive ${names[0]}"
+    Foot "${#names[@]} archived · ${e_dim}$(ArchiveDir)${e_reset}    $NEXT_TEXT"
 }
 
 ArchiveOne() {
@@ -917,8 +1291,8 @@ ArchiveOne() {
 
     if ! ValidServiceName "$name"; then
         Say bad "Archive needs a service name."
-        Say info "dc archive plex"
-        Say info "dc archive all"
+        Say next "dc archive plex"
+        Say next "dc archive all"
         return 1
     fi
     src="$APPS/$name"
@@ -926,7 +1300,7 @@ ArchiveOne() {
     dest="$root/$name"
     if [[ -d "$dest" && ! -d "$src" ]]; then
         Say info "Already archived: $name"
-        Say info "dc unarchive $name"
+        Say next "dc unarchive $name"
         return 1
     fi
     if [[ ! -d "$src" ]]; then
@@ -941,8 +1315,8 @@ ArchiveOne() {
         enabled=1
         if CheckStatus "$name"; then
             Say bad "Service is up. Stop it before archiving."
-            Say info "dc down $name"
-            Say info "dc disable $name"
+            Say next "dc down $name"
+            Say next "dc disable $name"
             return 1
         fi
         if [[ "$mode" != "noask" ]]; then
@@ -976,7 +1350,7 @@ ArchiveOne() {
         return 1
     fi
     Say ok "Archived $name."
-    [[ "$mode" == "noask" ]] || Say info "dc unarchive $name"
+    [[ "$mode" == "noask" ]] || Say next "dc unarchive $name"
     return 0
 }
 
@@ -986,8 +1360,8 @@ UnarchiveOne() {
 
     if ! ValidServiceName "$name"; then
         Say bad "Unarchive needs a service name."
-        Say info "dc unarchive plex"
-        Say info "dc unarchive all"
+        Say next "dc unarchive plex"
+        Say next "dc unarchive all"
         return 1
     fi
     root="$(ArchiveDir)"
@@ -1017,7 +1391,7 @@ UnarchiveOne() {
         return 1
     fi
     Say ok "Unarchived $name (still disabled)."
-    [[ "$mode" == "noask" ]] || Say info "dc enable $name"
+    [[ "$mode" == "noask" ]] || Say next "dc enable $name"
     return 0
 }
 
@@ -1051,11 +1425,11 @@ Archive() {
     local dir name
     local -a targets=()
 
-    Banner "archive"
     if [[ -z "${folder:-}" ]]; then
         ListArchived
         return 0
     fi
+    Banner "archive"
     if [[ "$folder" != "all" ]]; then
         ArchiveOne "$folder"
         return
@@ -1073,11 +1447,11 @@ Unarchive() {
     local dir name
     local -a targets=()
 
-    Banner "unarchive"
     if [[ -z "${folder:-}" ]]; then
         ListArchived
         return 0
     fi
+    Banner "unarchive"
     if [[ "$folder" != "all" ]]; then
         UnarchiveOne "$folder"
         return
@@ -1435,12 +1809,12 @@ Rename() {
     new="${new,,}"
     if ! ValidServiceName "$old"; then
         Say bad "Rename needs the current service name."
-        Say info "dc rename old-name new-name"
+        Say next "dc rename old-name new-name"
         exit 1
     fi
     if [[ ${#EXTRA_ARGS[@]} -ne 1 ]] || ! ValidServiceName "$new"; then
         Say bad "Rename needs one new service name."
-        Say info "dc rename old-name new-name"
+        Say next "dc rename old-name new-name"
         exit 1
     fi
     if [[ "$old" == "$new" ]]; then
@@ -1518,7 +1892,7 @@ Rename() {
     fi
     if [[ ${#env_skip[@]} -gt 0 ]]; then
         Say warn "Env keys left unchanged if renamed: ${env_skip[*]}"
-        Say info "dc where KEY"
+        Say next "dc where KEY"
     fi
     if [[ ${#skipped[@]} -gt 0 ]]; then
         Say warn "Outside mounts stay as written:"
@@ -1596,7 +1970,7 @@ Rename() {
         Say info "Still archived. dc unarchive $new"
     else
         Say info "Disabled. dc enable $new"
-        Say info "dc up $new"
+        Say next "dc up $new"
     fi
 }
 
@@ -1813,6 +2187,59 @@ Cmd() {
     printf '\n'
 }
 
+# Sets CHANGE_LABEL to what a compose run did, from its output file: a count of
+# each finished state ("1 recreated, 1 started, 2 running"). Sets CHANGE_OTHER
+# to 1 when the output also holds lines that are not resource states, such as
+# a warning, so the caller can show them.
+ComposeChangeLabel() {
+    local file="$1" line status code key n
+    local -A tally=()
+    local -a order=()
+    CHANGE_LABEL="" CHANGE_OTHER=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        code=0
+        status="$(ComposeLineStatus "$line")" || code=$?
+        if [[ "$code" -eq 2 ]]; then
+            CHANGE_OTHER=1
+            continue
+        fi
+        [[ "$code" -eq 0 && "$status" != "InUse" ]] || continue
+        key="${status,,}"
+        # Steps on the way to a state (Creating, Recreate, Waiting) are not counted.
+        case "$key" in
+            creating|recreating|starting|stopping|removing|restarting|pulling|building|waiting|killing|pausing|unpausing) continue ;;
+            create|recreate|start|stop|remove|restart|pull|build|kill|pause|unpause|wait) continue ;;
+        esac
+        [[ -n "${tally[$key]+x}" ]] || order+=("$key")
+        tally["$key"]=$((${tally[$key]:-0} + 1))
+    done < <(tr '\r' '\n' < "$file")
+    for key in "${order[@]}"; do
+        n="${tally[$key]}"
+        CHANGE_LABEL+="${CHANGE_LABEL:+, }$n $key"
+    done
+    [[ -n "$CHANGE_LABEL" ]] || CHANGE_LABEL="done"
+}
+
+# Sets ERROR_LINE to the last line of output file $1, shortened from the left
+# to fit $2 columns: "Error response from daemon: …: Bind for 0.0.0.0:53 failed"
+# keeps the end, which names the cause.
+LastErrorLine() {
+    local file="$1" max="$2" line last=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -n "$line" ]] && last="$line"
+    done < <(tr '\r' '\n' < "$file")
+    while (( ${#last} > max )) && [[ "$last" == *": "* ]]; do
+        last="${last#*: }"
+    done
+    ERROR_LINE="${last:-failed}"
+}
+
+# Runs one compose command for a service in a batch and prints its row in the
+# live table: unchanged, changed (with what changed), or failed (with the last
+# error line). Output that needs reading in full is kept in BATCH_NOTE_* and
+# printed under the table by RunServices. Sets BRIEF_KIND.
 RunComposeBrief() {
     local index="$1"
     local total="$2"
@@ -1820,8 +2247,8 @@ RunComposeBrief() {
     local file="$4"
     shift 4
     local verb="${1:-}"
-    local outfile pid start now status=0 shown_live=0 spin='|/-\' tick=0
-    local label
+    local outfile pid start status=0 spin='|/-\' tick=0
+    local label last cols
 
     BRIEF_KIND=changed
     outfile="$(mktemp)" || {
@@ -1832,45 +2259,51 @@ RunComposeBrief() {
     pid=$!
     start=$SECONDS
     while kill -0 "$pid" 2>/dev/null; do
-        now=$SECONDS
-        if [[ $((now - start)) -ge 3 ]]; then
-            printf "\r\033[K%b── %s ──%b\n" "$c_yellow" "$name" "$c_reset"
-            if tail --pid="$pid" -n +1 -f "$outfile" 2>/dev/null; then
-                shown_live=1
-            fi
-            break
-        fi
         if [[ -t 1 ]]; then
-            tick=$(( (tick + 1) % 4 ))
-            printf "\r  %b%s%b  %3d/%-3d  %s" "$c_teal" "${spin:tick:1}" "$c_reset" "$index" "$total" "$name"
+            tick=$((tick + 1))
+            # Every half second, show the newest line of output beside the spinner.
+            if (( tick % 10 == 1 )); then
+                last="$(tr '\r' '\n' < "$outfile" 2>/dev/null | tail -n 1)"
+                last="${last#"${last%%[![:space:]]*}"}"
+                TermWidth
+                cols=$((TERM_COLS - ${#name} - 24))
+                (( cols < 0 )) && cols=0
+                last="${last:0:cols}"
+            fi
+            ElapsedText $((SECONDS - start))
+            printf "\r\033[K  %b%s%b  %d/%d  %s  %b%s  %s%b" "$c_teal" "${spin:tick%4:1}" "$c_reset" \
+                "$index" "$total" "$name" "$c_dim" "$ELAPSED_TEXT" "$last" "$c_reset"
         fi
         sleep 0.05
     done
-    if [[ "$shown_live" -eq 0 && -t 1 ]]; then
-        printf "\r\033[K"
-    fi
+    [[ -t 1 ]] && printf "\r\033[K"
     wait "$pid" || status=$?
     if [[ "$status" -ne 0 ]]; then
         BRIEF_KIND=failed
-        printf "  %b✘%b  %3d/%-3d  %s\n" "$c_red" "$c_reset" "$index" "$total" "$name"
-        [[ "$shown_live" -eq 1 ]] || cat "$outfile"
+        LastErrorLine "$outfile" "${TBL_W[3]}"
+        TableLiveRow "$index/$total" "${e_red}✘${e_reset} $name" "${e_red}failed${e_reset}" "${e_red}${ERROR_LINE}${e_reset}"
+        BATCH_NOTE_NAME+=("$name")
+        BATCH_NOTE_KIND+=(failed)
+        BATCH_NOTE_TEXT+=("$(tr '\r' '\n' < "$outfile")")
         rm -f "$outfile"
         return "$status"
     fi
-    if [[ "$shown_live" -eq 0 ]] && ComposeOutputSteady "$verb" "$outfile"; then
+    if ComposeOutputSteady "$verb" "$outfile"; then
         BRIEF_KIND=steady
         label="$(ComposeSteadyLabel "$verb" "$outfile")"
-        printf "  %b✔%b  %b%3d/%-3d%b  %-${ROW_NAME_WIDTH:-16}s  %b│%b  %b%s%b\n" \
-            "$c_green" "$c_reset" "$c_dim" "$index" "$total" "$c_reset" "$name" \
-            "$c_dim" "$c_reset" "$c_dim" "$label" "$c_reset"
+        TableLiveRow "$index/$total" "${e_green}✔${e_reset} $name" "${e_dim}unchanged${e_reset}" "${e_dim}${label}${e_reset}"
         rm -f "$outfile"
         return 0
     fi
     BRIEF_KIND=changed
-    if [[ "$shown_live" -eq 0 ]]; then
-        printf "  %b↑%b  %3d/%-3d  %s\n" "$c_yellow" "$c_reset" "$index" "$total" "$name"
-        cat "$outfile"
+    ComposeChangeLabel "$outfile"
+    if [[ "$CHANGE_OTHER" -eq 1 ]]; then
+        CHANGE_LABEL+=" ${e_dim}· output below${e_reset}"
+        BATCH_NOTE_NAME+=("$name")
+        BATCH_NOTE_KIND+=(changed)
+        BATCH_NOTE_TEXT+=("$(tr '\r' '\n' < "$outfile")")
     fi
+    TableLiveRow "$index/$total" "${e_yellow}↑${e_reset} $name" "${e_yellow}changed${e_reset}" "$CHANGE_LABEL"
     rm -f "$outfile"
     return 0
 }
@@ -1882,7 +2315,7 @@ RunServices() {
     local pretty=0
     local dir path failed=0 ran=0 answer
     local -a names=()
-    local index=0 unchanged=0 changed=0 failed_color name_width=16
+    local index=0 unchanged=0 changed=0 name_width=7 count_width detail_width i foot began
     case "$verb" in
         up|start|stop|restart|pause|unpause|down) pretty=1 ;;
     esac
@@ -1914,8 +2347,25 @@ RunServices() {
             Say warn "No enabled services found."
             return
         fi
-        name_width="$(ColumnWidth 16 "${names[@]}")"
-        ROW_NAME_WIDTH="$name_width"
+        if [[ "$pretty" -eq 1 ]]; then
+            # The table is printed a row at a time, so its widths are set here.
+            # Detail takes what the terminal has left, up to 60 columns.
+            name_width="$(ColumnWidth 5 "${names[@]}")"
+            name_width=$((name_width + 2))
+            i=${#names[@]}
+            count_width=$((2 * ${#i} + 1))
+            TermWidth
+            detail_width=60
+            if (( TERM_COLS > 0 )); then
+                detail_width=$((TERM_COLS - count_width - name_width - 9 - 15))
+                (( detail_width > 60 )) && detail_width=60
+                (( detail_width < 16 )) && detail_width=16
+            fi
+            BATCH_NOTE_NAME=() BATCH_NOTE_KIND=() BATCH_NOTE_TEXT=()
+            began=$SECONDS
+            printf "\n"
+            TableLiveOpen "llll" "$count_width" "$name_width" 9 "$detail_width" -- "#" "Service" "Result" "Detail"
+        fi
         for path in "${names[@]}"; do
             index=$((index+1))
             ran=1
@@ -1937,11 +2387,28 @@ RunServices() {
             fi
         done
         if [[ "$pretty" -eq 1 && "$ran" -eq 1 ]]; then
-            failed_color="$c_dim"
-            [[ "$failed" -gt 0 ]] && failed_color="$c_red"
-            printf "%b──%b %d unchanged %b·%b %d changed %b·%b %b%d failed%b\n" \
-                "$c_teal" "$c_reset" "$unchanged" "$c_dim" "$c_reset" "$changed" \
-                "$c_dim" "$c_reset" "$failed_color" "$failed" "$c_reset"
+            TableLiveClose
+            for i in "${!BATCH_NOTE_NAME[@]}"; do
+                if [[ "${BATCH_NOTE_KIND[$i]}" == failed ]]; then
+                    printf "  %b── %s ──%b\n" "$c_red" "${BATCH_NOTE_NAME[$i]}" "$c_reset"
+                else
+                    printf "  %b── %s ──%b\n" "$c_yellow" "${BATCH_NOTE_NAME[$i]}" "$c_reset"
+                fi
+                printf '%s\n' "${BATCH_NOTE_TEXT[$i]}"
+            done
+            ElapsedText $((SECONDS - began))
+            foot="${unchanged} unchanged · "
+            if [[ "$changed" -gt 0 ]]; then
+                foot+="${e_yellow}${changed} changed${e_reset} · "
+            else
+                foot+="0 changed · "
+            fi
+            if [[ "$failed" -gt 0 ]]; then
+                foot+="${e_red}${failed} failed${e_reset}"
+            else
+                foot+="0 failed"
+            fi
+            Foot "$foot ${e_dim}· ${ELAPSED_TEXT}${e_reset}"
         fi
         [[ "$failed" -eq 0 ]] || exit 1
         return
@@ -1977,7 +2444,7 @@ RunServices() {
                 return
                 ;;
             *)
-                Say info "dc enable $service"
+                Say next "dc enable $service"
                 exit 1
                 ;;
         esac
@@ -2205,10 +2672,12 @@ LastHealthLine() {
     OneLine "$last"
 }
 
-PrintLogTail() {
+# Sets LOG_TAIL to the last six non-empty log lines of container $1.
+LogTail() {
     local name="$1"
     local -a kept=()
     local line i start
+    LOG_TAIL=()
     while IFS= read -r line; do
         line="${line//$'\r'/}"
         line="$(printf '%s' "$line" | sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g')"
@@ -2224,7 +2693,7 @@ PrintLogTail() {
         start=$(( ${#kept[@]} - 6 ))
     fi
     for (( i=start; i<${#kept[@]}; i++ )); do
-        printf "       %b%s%b\n" "$c_dim" "${kept[$i]}" "$c_reset"
+        LOG_TAIL+=("${kept[$i]}")
     done
 }
 
@@ -2262,13 +2731,76 @@ ShortenPorts() {
     printf '%s' "$out"
 }
 
-Ps() {
-    local low i ports_text mark color
-    local svc_w name_w status_w
-    local want="" have_dir=0
+# Splits a docker ps status into CTR_STATE ("healthy", "exited (1)"), CTR_AGE
+# ("2d", "14s ago"), CTR_MARK, and CTR_COLOR, so the state can be read down a column.
+ContainerState() {
+    local status="$1" low age="" n unit
+    low="${status,,}"
+    CTR_STATE="$low" CTR_AGE="-" CTR_MARK="!" CTR_COLOR="$e_yellow"
+    case "$low" in
+        up\ *)
+            age="${status#* }"
+            CTR_STATE="running" CTR_MARK="✔" CTR_COLOR="$e_green"
+            if [[ "$age" == *" ("*")" ]]; then
+                CTR_STATE="${age##* (}"
+                CTR_STATE="${CTR_STATE%)}"
+                CTR_STATE="${CTR_STATE,,}"
+                age="${age% (*}"
+            fi
+            case "$CTR_STATE" in
+                healthy|running) ;;
+                paused) CTR_MARK="!" CTR_COLOR="$e_yellow" ;;
+                health:\ starting) CTR_STATE="starting" CTR_MARK="!" CTR_COLOR="$e_yellow" ;;
+                *) CTR_MARK="!" CTR_COLOR="$e_yellow" ;;
+            esac
+            ;;
+        restarting*)
+            CTR_STATE="restarting"
+            age="${status#*) }"
+            ;;
+        exited*|dead*)
+            CTR_STATE="${low%%)*}"
+            [[ "$low" == *")"* ]] && CTR_STATE+=")"
+            CTR_MARK="✘" CTR_COLOR="$e_red"
+            age="${status#*) }"
+            [[ "$age" == "$status" ]] && age=""
+            ;;
+        created*)
+            CTR_STATE="created"
+            ;;
+        *) return 0 ;;
+    esac
+    # "2 days", "About an hour", "Less than a second", "14 seconds ago"
+    [[ -n "$age" ]] || return 0
+    low="${age,,}"
+    low="${low/about an /1 }"
+    low="${low/about a /1 }"
+    low="${low/less than a second/1 second}"
+    if [[ "$low" =~ ^([0-9]+)\ ([a-z]+)(\ ago)?$ ]]; then
+        n="${BASH_REMATCH[1]}"
+        unit="${BASH_REMATCH[2]}"
+        case "$unit" in
+            second*) unit=s ;;
+            minute*) unit=m ;;
+            hour*) unit=h ;;
+            day*) unit=d ;;
+            week*) unit=w ;;
+            month*) unit=mo ;;
+            year*) unit=y ;;
+        esac
+        CTR_AGE="${n}${unit}${BASH_REMATCH[3]}"
+    else
+        CTR_AGE="$age"
+    fi
+}
 
-    Banner "ps"
+Ps() {
+    local i ports_text service prev="" running=0 trouble=0 stopped=0 foot
+    local want="" have_dir=0
+    local -a order=()
+
     if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+        Banner "ps"
         RunServices "$folder" ps "${EXTRA_ARGS[@]}"
         return
     fi
@@ -2285,45 +2817,55 @@ Ps() {
         Say info "No containers."
         return 0
     fi
-    svc_w="$(ColumnWidth 7 "${CTR_SVC[@]}")"
-    name_w="$(ColumnWidth 4 "${CTR_NAME[@]}")"
-    status_w="$(ColumnWidth 6 "${CTR_STATUS[@]}")"
-    printf "%b       %-*s  │  %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-        "$svc_w" "service" "$name_w" "name" \
-        "$status_w" "status" "ports" "$c_reset"
+    # Containers that no compose project started sort first; show them last.
     for i in "${!CTR_NAME[@]}"; do
-        low="${CTR_STATUS[$i],,}"
-        case "$low" in
-            *restarting*|*unhealthy*) mark="·"; color="$c_yellow" ;;
-            up\ *|*healthy*) mark="✔"; color="$c_green" ;;
-            *exited*|*dead*) mark="✘"; color="$c_red" ;;
-            *) mark="·"; color="$c_yellow" ;;
-        esac
-        ports_text="${CTR_PORTS[$i]}"
-        [[ -z "$ports_text" ]] && ports_text="-"
-        StatusColor "${CTR_STATUS[$i]}"
-        printf "  %b%s%b  %-*s  %b│%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %s\n" \
-            "$color" "$mark" "$c_reset" \
-            "$svc_w" "${CTR_SVC[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$name_w" "${CTR_NAME[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$STATUS_COLOR" "$status_w" "${CTR_STATUS[$i]}" "$c_reset" \
-            "$c_dim" "$c_reset" \
-            "$ports_text"
+        [[ "${CTR_SVC[$i]}" != "-" ]] && order+=("$i")
+    done
+    for i in "${!CTR_NAME[@]}"; do
+        [[ "${CTR_SVC[$i]}" == "-" ]] && order+=("$i")
     done
     printf "\n"
-    Say info "${#CTR_NAME[@]} container(s)."
+    TableNew "lllrl" "Service" "Container" "State" "Uptime" "Ports"
+    for i in "${order[@]}"; do
+        ContainerState "${CTR_STATUS[$i]}"
+        case "$CTR_MARK" in
+            "✔") running=$((running + 1)) ;;
+            "✘") stopped=$((stopped + 1)) ;;
+            *) trouble=$((trouble + 1)) ;;
+        esac
+        ports_text="${CTR_PORTS[$i]}"
+        [[ -z "$ports_text" ]] && ports_text="${e_dim}-${e_reset}"
+        # The service name is shown once per group of containers.
+        service="${CTR_SVC[$i]}"
+        if [[ "$service" == "$prev" ]]; then
+            service=""
+        else
+            prev="$service"
+            [[ "$service" == "-" ]] && service="${e_dim}(not dc)${e_reset}"
+        fi
+        TableRow "$service" "${CTR_COLOR}${CTR_MARK}${e_reset} ${CTR_NAME[$i]}" \
+            "${CTR_COLOR}${CTR_STATE}${e_reset}" "$CTR_AGE" "$ports_text"
+    done
+    TableEnd
+    foot="${#CTR_NAME[@]} containers · ${e_green}${running} running${e_reset}"
+    [[ "$trouble" -gt 0 ]] && foot+=" · ${e_yellow}${trouble} unhealthy or restarting${e_reset}"
+    [[ "$stopped" -gt 0 ]] && foot+=" · ${e_red}${stopped} exited${e_reset}"
+    if (( trouble + stopped > 0 )); then
+        NextCmd "dc issue"
+        foot+="    $NEXT_TEXT"
+    fi
+    Foot "$foot"
 }
 
 Issue() {
     local want="" have_dir=0
-    local i kind hint health cmd title mark color low
-    local oom restarts code error policy blob
+    local i kind hint health cmd service prev="" line width
+    local oom restarts code error policy blob low
     local sep=$'\x1e'
     local problems=0
+    local -a p_title=() p_health=() p_logs=() cmds=() lines=()
+    local -A seen_cmd=()
 
-    Banner "issue"
     if [[ -n "$folder" && "$folder" != "all" ]]; then
         want="${folder,,}"
         [[ -d "$APPS/$folder" ]] && have_dir=1
@@ -2334,6 +2876,7 @@ Issue() {
         exit 1
     fi
 
+    TableNew "llll" "Service" "Container" "State" "Why"
     for i in "${!CTR_NAME[@]}"; do
         kind="$(ClassifyStatus "${CTR_STATUS[$i]}")"
         [[ -n "$kind" ]] || continue
@@ -2351,43 +2894,32 @@ Issue() {
         fi
         KeepIssue "$kind" "$oom" "$restarts" "$code" || continue
 
-        if [[ "$problems" -gt 0 ]]; then
-            printf "\n"
-        fi
         problems=$((problems + 1))
-        case "$kind" in
-            exited|dead) mark="✘"; color="$c_red" ;;
-            *) mark="!"; color="$c_yellow" ;;
-        esac
         hint="$(IssueHint "$kind" "$oom" "$restarts" "$code" "$error" "$policy")"
-        if [[ "$kind" == "unhealthy" ]]; then
-            health="$(LastHealthLine "${CTR_NAME[$i]}")"
-            if [[ -n "$health" ]]; then
-                hint="Health check is failing: $health"
-                [[ -n "$error" ]] && hint+=" $error"
-            fi
-        fi
-        if [[ "${CTR_SVC[$i]}" == "-" ]]; then
-            title="${CTR_NAME[$i]}"
+        health=""
+        [[ "$kind" == "unhealthy" ]] && health="$(LastHealthLine "${CTR_NAME[$i]}")"
+        ContainerState "${CTR_STATUS[$i]}"
+        [[ "$CTR_AGE" == *ago ]] && hint+=" ${e_dim}· ${CTR_AGE}${e_reset}"
+        # The service name is shown once per group of containers.
+        service="${CTR_SVC[$i]}"
+        if [[ "$service" == "$prev" ]]; then
+            service=""
         else
-            title="${CTR_SVC[$i]}"
+            prev="$service"
+            [[ "$service" == "-" ]] && service="${e_dim}(not dc)${e_reset}"
         fi
-        printf "  %b%s%b  %s\n" "$color" "$mark" "$c_reset" "$title"
-        StatusColor "${CTR_STATUS[$i]}"
-        if [[ "$title" != "${CTR_NAME[$i]}" ]]; then
-            printf "     %b%s%b  %b·%b  %b%s%b\n" "$c_dim" "${CTR_NAME[$i]}" "$c_reset" \
-                "$c_dim" "$c_reset" "$STATUS_COLOR" "${CTR_STATUS[$i]}" "$c_reset"
-        else
-            printf "     %b%s%b\n" "$STATUS_COLOR" "${CTR_STATUS[$i]}" "$c_reset"
-        fi
-        printf "     %s\n" "$hint"
+        TableRow "$service" "${CTR_COLOR}${CTR_MARK}${e_reset} ${CTR_NAME[$i]}" \
+            "${CTR_COLOR}${CTR_STATE}${e_reset}" "$hint"
         while IFS= read -r cmd; do
-            [[ -z "$cmd" ]] && continue
-            printf "     %b%s%b\n" "$c_teal" "$cmd" "$c_reset"
+            [[ -z "$cmd" || -n "${seen_cmd[$cmd]+x}" ]] && continue
+            seen_cmd["$cmd"]=1
+            cmds+=("$cmd")
         done < <(IssueCommands "$kind" "${CTR_SVC[$i]}" "${CTR_NAME[$i]}")
-        if [[ "$kind" != "created" ]]; then
-            PrintLogTail "${CTR_NAME[$i]}"
-        fi
+        LOG_TAIL=()
+        [[ "$kind" != "created" ]] && LogTail "${CTR_NAME[$i]}"
+        p_title+=("${CTR_COLOR}${CTR_MARK}${e_reset} ${e_bold}${CTR_NAME[$i]}${e_reset}")
+        p_health+=("$health")
+        p_logs+=("$(printf '%s\n' "${LOG_TAIL[@]}")")
     done
 
     if [[ "$problems" -eq 0 ]]; then
@@ -2395,22 +2927,102 @@ Issue() {
         return 0
     fi
     printf "\n"
-    Say warn "${problems} container(s) need attention."
+    TableEnd
+    # Panels are at least as wide as the table above them.
+    width=$((3 * TBL_N - 3))
+    for i in "${TBL_W[@]}"; do
+        width=$((width + i))
+    done
+    PANEL_MIN="$width"
+    for i in "${!p_title[@]}"; do
+        lines=()
+        [[ -n "${p_health[$i]}" ]] && lines+=("${p_health[$i]}")
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && lines+=("${e_dim}${line}${e_reset}")
+        done <<< "${p_logs[$i]}"
+        [[ ${#lines[@]} -gt 0 ]] || continue
+        if [[ -n "${p_health[$i]}" ]]; then
+            Panel "$e_dim" "${p_title[$i]} ${e_dim}· health check, then last log lines${e_reset}" "${lines[@]}"
+        else
+            Panel "$e_dim" "${p_title[$i]} ${e_dim}· last log lines${e_reset}" "${lines[@]}"
+        fi
+    done
+    PANEL_MIN=0
+    Foot "${e_yellow}${problems} container(s) need attention${e_reset}"
+    for cmd in "${cmds[@]}"; do
+        NextCmd "$cmd"
+        Foot "$NEXT_TEXT"
+    done
+}
+
+# Reads "name<sep>cpu%<sep>used / limit<sep>mem%<sep>in / out" lines and prints
+# the containers named in $2 (one per line) sorted by CPU, highest first, as
+# cpu|used|mem%|in|out|name, then one "total|cpu|memory|mem%" line. Memory is
+# summed in bytes and shown in MiB or GiB.
+StatsRows() {
+    STATS_KEEP="$2" awk -F "$1" '
+        function bytes(v,    n, u) {
+            n = v + 0
+            u = v
+            sub(/^[0-9.]+/, "", u)
+            if (u == "kB") return n * 1000
+            if (u == "MB") return n * 1000 * 1000
+            if (u == "GB") return n * 1000 * 1000 * 1000
+            if (u == "KiB") return n * 1024
+            if (u == "MiB") return n * 1024 * 1024
+            if (u == "GiB") return n * 1024 * 1024 * 1024
+            if (u == "TiB") return n * 1024 * 1024 * 1024 * 1024
+            return n
+        }
+        function spaced(v,    n, u) {
+            n = v
+            sub(/[A-Za-z]+$/, "", n)
+            u = v
+            sub(/^[0-9.]+/, "", u)
+            return n " " u
+        }
+        BEGIN {
+            wanted = split(ENVIRON["STATS_KEEP"], list, "\n")
+            for (i = 1; i <= wanted; i++) keep[list[i]] = 1
+        }
+        NF >= 5 {
+            name = $1
+            sub(/^\//, "", name)
+            if (!(name in keep)) next
+            cpu = $2; sub(/%$/, "", cpu)
+            memp = $4; sub(/%$/, "", memp)
+            used = $3; sub(/ *\/.*$/, "", used)
+            nin = $5; sub(/ *\/.*$/, "", nin)
+            nout = $5; sub(/^.*\/ */, "", nout)
+            rows[++count] = sprintf("%s|%s|%s|%s|%s|%s", cpu, spaced(used), memp, spaced(nin), spaced(nout), name)
+            key[count] = cpu + 0
+            tcpu += cpu; tmemp += memp; tmem += bytes(used)
+        }
+        END {
+            for (i = 1; i <= count; i++) {
+                best = i
+                for (j = i + 1; j <= count; j++) if (key[j] > key[best]) best = j
+                t = rows[i]; rows[i] = rows[best]; rows[best] = t
+                k = key[i]; key[i] = key[best]; key[best] = k
+                print rows[i]
+            }
+            if (tmem >= 1024 * 1024 * 1024) mem = sprintf("%.2f GiB", tmem / 1024 / 1024 / 1024)
+            else mem = sprintf("%.1f MiB", tmem / 1024 / 1024)
+            printf "total|%.2f|%s|%.2f\n", tcpu, mem, tmemp
+        }
+    '
 }
 
 Stats() {
-    local sep=$'\x1e' line name cpu mem memp net used
-    local -A cpu_of=() mem_of=() memp_of=() net_of=()
-    local -a row_svc=() row_name=() row_cpu=() row_mem=() row_net=()
-    local i svc_w name_w cpu_w mem_w
+    local sep=$'\x1e' cpu mem memp nin nout name service i
+    local -A svc_of=()
     local want="" have_dir=0
     local fmt="{{.Name}}${sep}{{.CPUPerc}}${sep}{{.MemUsage}}${sep}{{.MemPerc}}${sep}{{.NetIO}}"
-    local stats_file
+    local stats_file count=0
 
     local -a running=()
     local low
 
-    Banner "stats"
     if [[ -n "$folder" && "$folder" != "all" ]]; then
         want="${folder,,}"
         [[ -d "$APPS/$folder" ]] && have_dir=1
@@ -2428,72 +3040,53 @@ Stats() {
         low="${CTR_STATUS[$i],,}"
         [[ "$low" == up\ * ]] || continue
         running+=("${CTR_NAME[$i]}")
+        svc_of["${CTR_NAME[$i]}"]="${CTR_SVC[$i]}"
     done
     if [[ ${#running[@]} -eq 0 ]]; then
         Say info "No running containers."
         return 0
     fi
 
-    Say info "Sampling running containers."
+    [[ -t 2 ]] && printf '\r\033[K  %b·%b  Sampling running containers.' "$c_teal" "$c_reset" >&2
     stats_file="$(mktemp)" || {
         Say bad "docker stats failed."
         return 1
     }
     if ! docker stats --no-stream --format "$fmt" "${running[@]}" >"$stats_file" 2>"$stats_file.err"; then
+        [[ -t 2 ]] && printf '\r\033[K' >&2
         Say bad "docker stats failed."
         cat "$stats_file.err" >&2
         rm -f "$stats_file" "$stats_file.err"
         return 1
     fi
+    [[ -t 2 ]] && printf '\r\033[K' >&2
     rm -f "$stats_file.err"
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        IFS=$sep read -r name cpu mem memp net <<< "$line"
-        name="${name#/}"
-        [[ -z "$name" ]] && continue
-        cpu_of["$name"]="$cpu"
-        mem_of["$name"]="$mem"
-        memp_of["$name"]="$memp"
-        net_of["$name"]="$net"
-    done < "$stats_file"
-    rm -f "$stats_file"
 
-    for i in "${!CTR_NAME[@]}"; do
-        name="${CTR_NAME[$i]}"
-        [[ -n "${cpu_of[$name]:-}" ]] || continue
-        used="${mem_of[$name]%% / *}"
-        row_svc+=("${CTR_SVC[$i]}")
-        row_name+=("$name")
-        row_cpu+=("${cpu_of[$name]}")
-        row_mem+=("$used  ${memp_of[$name]}")
-        row_net+=("${net_of[$name]}")
-    done
-    if [[ ${#row_name[@]} -eq 0 ]]; then
+    TableNew "llrrrrr" "Service" "Container" "CPU %" "Memory" "Mem %" "Net in" "Net out"
+    while IFS='|' read -r cpu mem memp nin nout name; do
+        if [[ "$cpu" == total ]]; then
+            [[ "$count" -gt 0 ]] || break
+            TableRule
+            TableRow "${e_bold}total${e_reset}" "${e_bold}${count} running${e_reset}" "${e_bold}${mem}${e_reset}" \
+                "${e_bold}${memp}${e_reset}" "${e_bold}${nin}${e_reset}" "" ""
+            continue
+        fi
+        [[ -n "$name" ]] || continue
+        count=$((count + 1))
+        service="${svc_of[$name]:--}"
+        [[ "$service" == "-" ]] && service="${e_dim}(not dc)${e_reset}"
+        # One busy container is the usual reason to look at this screen.
+        [[ "${cpu%%.*}" =~ ^[0-9]+$ && "${cpu%%.*}" -ge 50 ]] && cpu="${e_yellow}${cpu}${e_reset}"
+        TableRow "$service" "$name" "$cpu" "$mem" "$memp" "$nin" "$nout"
+    done < <(StatsRows "$sep" "$(printf '%s\n' "${running[@]}")" < "$stats_file")
+    rm -f "$stats_file"
+    if [[ "$count" -eq 0 ]]; then
         Say info "No running containers."
         return 0
     fi
-    svc_w="$(ColumnWidth 7 "${row_svc[@]}")"
-    name_w="$(ColumnWidth 4 "${row_name[@]}")"
-    cpu_w="$(ColumnWidth 3 "${row_cpu[@]}")"
-    mem_w="$(ColumnWidth 3 "${row_mem[@]}")"
-    printf "%b       %-*s  │  %-*s  │  %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-        "$svc_w" "service" "$name_w" "name" \
-        "$cpu_w" "cpu" "$mem_w" "memory" "network" "$c_reset"
-    for i in "${!row_name[@]}"; do
-        printf "  %b·%b  %-*s  %b│%b  %-*s  %b│%b  %-*s  %b│%b  %-*s  %b│%b  %s\n" \
-            "$c_teal" "$c_reset" \
-            "$svc_w" "${row_svc[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$name_w" "${row_name[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$cpu_w" "${row_cpu[$i]}" \
-            "$c_dim" "$c_reset" \
-            "$mem_w" "${row_mem[$i]}" \
-            "$c_dim" "$c_reset" \
-            "${row_net[$i]}"
-    done
     printf "\n"
-    Say info "${#row_name[@]} running container(s)."
+    TableEnd
+    Foot "${e_dim}sorted by CPU${e_reset}"
 }
 
 Disk() {
@@ -2513,8 +3106,8 @@ Clean() {
             --yes) yes=1 ;;
             *)
                 Say bad "Clean takes an optional --yes."
-                Say info "dc clean"
-                Say info "dc clean --yes"
+                Say next "dc clean"
+                Say next "dc clean --yes"
                 exit 1
                 ;;
         esac
@@ -2576,12 +3169,12 @@ Cp() {
     Banner "cp"
     if [[ -z "$folder" || "$folder" == "all" ]]; then
         Say bad "Copy needs a service name."
-        Say info "dc cp plex -- ./file plex:/tmp/file"
+        Say next "dc cp plex -- ./file plex:/tmp/file"
         exit 1
     fi
     if [[ ${#EXTRA_ARGS[@]} -lt 2 ]]; then
         Say bad "Copy needs a source and a destination."
-        Say info "dc cp $folder -- ./file $folder:/tmp/file"
+        Say next "dc cp $folder -- ./file $folder:/tmp/file"
         exit 1
     fi
     RequireComposeFile "$APPS/$folder"
@@ -2786,7 +3379,7 @@ EnvsFill() {
     if [[ -z "$answer" || "$answer" == [yY] ]]; then
         OpenEditor "$target"
     elif [[ "$created" -eq 1 ]]; then
-        Say info "dc env $folder"
+        Say next "dc env $folder"
     fi
 }
 
@@ -3045,7 +3638,7 @@ ExtractVerify() {
     CheckDockerCompose
     if ! ExtractRender "$file" "$target" >"$EX_TMP/before" 2>/dev/null; then
         Say warn "The compose file does not pass docker compose config as it is now, so the result was not checked."
-        Say info "dc config $folder"
+        Say next "dc config $folder"
         return 0
     fi
     if ! ExtractRender "$EX_TMP/compose" "$EX_TMP/env" >"$EX_TMP/after" 2>"$EX_TMP/err"; then
@@ -3160,15 +3753,14 @@ EnvsExtract() {
     ExtractWrite "$EX_TMP/compose" "$file" || exit 1
     Say ok "Changed ${#EX_OLD[@]} line(s) in $file"
     [[ "$EX_SAME" -eq 1 ]] && Say info "Running containers do not need a restart."
-    Say info "dc envs $folder values"
+    Say next "dc envs $folder values"
 }
 
 Envs() {
-    local file show_values=0 do_fill=0 do_extract=0 arg name width from_w=7 source value src_color val_color rank
+    local file show_values=0 do_fill=0 do_extract=0 arg name source value rank from foot prev=""
     local -a names=() rows=()
     local missing=0
 
-    Banner "envs"
     for arg in "${EXTRA_ARGS[@]}"; do
         case "$arg" in
             values|--values|-v) show_values=1 ;;
@@ -3176,10 +3768,10 @@ Envs() {
             extract|--extract) do_extract=1 ;;
             *)
                 Say bad "Unknown argument: $arg"
-                Say info "dc envs plex"
-                Say info "dc envs plex values"
-                Say info "dc envs plex fill"
-                Say info "dc envs plex extract"
+                Say next "dc envs plex"
+                Say next "dc envs plex values"
+                Say next "dc envs plex fill"
+                Say next "dc envs plex extract"
                 exit 1
                 ;;
         esac
@@ -3190,19 +3782,21 @@ Envs() {
     fi
     if ! ValidServiceName "${folder:-}"; then
         Say bad "Envs needs a service name."
-        Say info "dc envs plex"
-        Say info "dc envs plex values"
-        Say info "dc envs plex fill"
-        Say info "dc envs plex extract"
+        Say next "dc envs plex"
+        Say next "dc envs plex values"
+        Say next "dc envs plex fill"
+        Say next "dc envs plex extract"
         exit 1
     fi
     RequireComposeFile "$APPS/$folder"
     file="$SVC_COMPOSE"
     if [[ "$do_fill" -eq 1 ]]; then
+        Banner "envs"
         EnvsFill "$file"
         return 0
     fi
     if [[ "$do_extract" -eq 1 ]]; then
+        Banner "envs"
         EnvsExtract "$file"
         return 0
     fi
@@ -3213,7 +3807,6 @@ Envs() {
         Say info "No env vars in $folder compose file."
         return 0
     fi
-    Say info "$folder · ${#names[@]} var(s)"
     if [[ "$show_values" -eq 1 ]]; then
         LoadEnvValuesForService "$file"
     fi
@@ -3230,51 +3823,40 @@ Envs() {
         esac
         rows+=("${rank}|${source}|${name}")
     done
-    width="$(ColumnWidth 3 "${names[@]}")"
+    printf "\n"
     if [[ "$show_values" -eq 1 ]]; then
-        printf "%b  %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-            "$width" "var" \
-            "$from_w" "from" \
-            "value" "$c_reset"
+        TableNew "lll" "Variable" "From" "Value"
     else
-        printf "%b  %-*s  │  %s%b\n" "$c_dim" \
-            "$width" "var" \
-            "from" "$c_reset"
+        TableNew "ll" "Variable" "From"
     fi
     while IFS='|' read -r rank source name; do
         [[ -n "$name" ]] || continue
-        if [[ "$source" == "service" ]]; then
-            src_color="$c_teal"
-        else
-            src_color="$c_dim"
-        fi
-        if [[ "$source" == "-" ]]; then
-            missing=$((missing + 1))
-        fi
+        # A rule separates shared, service, and unset variables.
+        [[ -n "$prev" && "$rank" != "$prev" ]] && TableRule
+        prev="$rank"
+        value="${e_dim}-${e_reset}"
+        case "$source" in
+            service) from="${e_teal}service${e_reset}" ;;
+            shared) from="shared" ;;
+            *)
+                missing=$((missing + 1))
+                from="${e_yellow}unset${e_reset}"
+                ;;
+        esac
         if [[ "$show_values" -eq 1 ]]; then
-            if [[ "$source" != "-" ]] && EnvGet "$name"; then
-                value="$ENV_GOT"
-                val_color="$c_reset"
-            else
-                value="-"
-                val_color="$c_dim"
-            fi
-            printf "  %b%-*s%b  %b│%b  %b%-*s%b  %b│%b  %b%s%b\n" \
-                "$c_teal" "$width" "$name" "$c_reset" \
-                "$c_dim" "$c_reset" \
-                "$src_color" "$from_w" "$source" "$c_reset" \
-                "$c_dim" "$c_reset" \
-                "$val_color" "$value" "$c_reset"
+            [[ "$source" != "-" ]] && EnvGet "$name" && value="$ENV_GOT"
+            TableRow "$name" "$from" "$value"
         else
-            printf "  %b%-*s%b  %b│%b  %b%s%b\n" \
-                "$c_teal" "$width" "$name" "$c_reset" \
-                "$c_dim" "$c_reset" \
-                "$src_color" "$source" "$c_reset"
+            TableRow "$name" "$from"
         fi
     done < <(printf '%s\n' "${rows[@]}" | LC_ALL=C sort -t '|' -k1,1n -k3,3)
+    TableEnd
+    foot="$folder · ${#names[@]} variable(s)"
     if [[ "$missing" -gt 0 ]]; then
-        printf "\n"
-        Say warn "$missing unset in shared or service env files."
+        NextCmd "dc envs $folder fill"
+        Foot "$foot · ${e_yellow}${missing} unset in shared or service env files${e_reset}    $NEXT_TEXT"
+    else
+        Foot "$foot · ${e_green}all set${e_reset}"
     fi
 }
 
@@ -3311,11 +3893,10 @@ EnvFileRefNames() {
 }
 
 Where() {
-    local var dir path compose_file in_compose in_env label width state name
+    local var dir path compose_file in_compose in_env label state name
     local -a names=() rows=()
     local defined=""
 
-    Banner "where"
     var="${WHERE_VAR:-}"
     if [[ -z "$var" ]]; then
         var="${EXTRA_ARGS[0]:-}"
@@ -3325,12 +3906,12 @@ Where() {
     fi
     if [[ ${#EXTRA_ARGS[@]} -gt 1 ]]; then
         Say bad "Where takes one env var name."
-        Say info "dc where MEDIA"
+        Say next "dc where MEDIA"
         exit 1
     fi
     if [[ -z "$var" || ! "$var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
         Say bad "Where needs an env var name."
-        Say info "dc where MEDIA"
+        Say next "dc where MEDIA"
         exit 1
     fi
     if [[ -n "${envFile:-}" && -f "$envFile" ]]; then
@@ -3358,40 +3939,27 @@ Where() {
         names+=("$path")
         rows+=("${path}|${state}|${label}")
     done
-    Say info "$var"
+    printf "\n"
     if [[ -n "$defined" ]]; then
-        Say info "Defined in shared"
+        Foot "${e_bold}${var}${e_reset} ${e_dim}· defined in shared${e_reset}"
+    else
+        Foot "${e_bold}${var}${e_reset}"
     fi
     if [[ ${#names[@]} -eq 0 ]]; then
-        Say info "Not referenced by any service."
+        Foot "${e_dim}Not referenced by any service.${e_reset}"
         return 0
     fi
-    Say info "${#names[@]} service(s)"
-    width="$(ColumnWidth 7 "${names[@]}")"
-    printf "%b  %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-        "$width" "service" \
-        8 "state" \
-        "in" "$c_reset"
+    TableNew "lll" "Service" "State" "Used in"
     while IFS='|' read -r name state label; do
         [[ -n "$name" ]] || continue
         if [[ "$state" == "enabled" ]]; then
-            printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %s\n" \
-                "$c_green" "✔" "$c_reset" \
-                "$width" "$name" \
-                "$c_dim" "$c_reset" \
-                "$c_green" 8 "enabled" "$c_reset" \
-                "$c_dim" "$c_reset" \
-                "$label"
+            TableRow "${e_green}✔${e_reset} $name" "${e_green}enabled${e_reset}" "$label"
         else
-            printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %s\n" \
-                "$c_red" "✘" "$c_reset" \
-                "$width" "$name" \
-                "$c_dim" "$c_reset" \
-                "$c_dim" 8 "disabled" "$c_reset" \
-                "$c_dim" "$c_reset" \
-                "$label"
+            TableRow "${e_dim}○ ${name}${e_reset}" "${e_dim}disabled${e_reset}" "$label"
         fi
     done < <(printf '%s\n' "${rows[@]}" | LC_ALL=C sort -t '|' -k1,1)
+    TableEnd
+    Foot "${#names[@]} service(s) use $var"
 }
 
 IsScriptSettingKey() {
@@ -3434,7 +4002,6 @@ Unused() {
     local -A touched=()
     local -a unused_keys=() all_dirs=()
 
-    Banner "unused"
 
     UnusedSpin() {
         local msg="$1"
@@ -3527,19 +4094,14 @@ Unused() {
         return 0
     fi
 
-    Say info "${#unused_keys[@]} unused"
-    width="$(ColumnWidth 3 "${unused_keys[@]}")"
-    printf "%b  %-*s  │  %s%b\n" "$c_dim" \
-        "$width" "key" \
-        "from" "$c_reset"
+    printf "\n"
+    TableNew "ll" "Key" "From"
     while IFS= read -r key; do
         [[ -n "$key" ]] || continue
-        source="${def_from[$key]}"
-        printf "  %-*s  %b│%b  %s\n" \
-            "$width" "$key" \
-            "$c_dim" "$c_reset" \
-            "$source"
+        TableRow "$key" "${def_from[$key]}"
     done < <(printf '%s\n' "${unused_keys[@]}" | LC_ALL=C sort -u)
+    TableEnd
+    Foot "${e_yellow}${#unused_keys[@]} unused${e_reset}"
 
     answer="$(Ask "Remove these unused env vars? [y/N]")"
     if [[ "$answer" != [yY] ]]; then
@@ -3863,7 +4425,7 @@ ComposeHostNames() {
 }
 
 Hosts() {
-    local short full name_w=8 full_w=12 count=0 i pid status=0
+    local short full count=0 i pid status=0
     local spin='|/-\' tick=0
     local -a names=() targets=()
     local -a ssh_opts=(-T -o BatchMode=yes -o ConnectTimeout=5 -o GSSAPIAuthentication=no -o PreferredAuthentications=publickey)
@@ -3879,7 +4441,6 @@ Hosts() {
         printf '\r\033[K' >&2
     }
 
-    Banner "host list"
     if [[ -z "${HOME:-}" ]]; then
         Say bad "HOME is not set."
         exit 1
@@ -3889,21 +4450,19 @@ Hosts() {
         full="$(ResolveHost "$short")"
         names+=("$short")
         targets+=("$full")
-        (( ${#short} > name_w )) && name_w=${#short}
-        (( ${#full} > full_w )) && full_w=${#full}
     done < <(ComposeHostNames)
     count=${#names[@]}
     if [[ "$count" -eq 0 ]]; then
         Say info "No hosts yet."
-        Say info "dc host add root@hostname"
+        Say next "dc host add root@hostname"
         return 0
     fi
-    printf "  %b%-*s  %-*s  %s%b\n" "$c_dim" "$name_w" "host" "$full_w" "connects as" "move" "$c_reset"
+    TableNew "lll" "Host" "Connects as" "Move"
     for ((i=0; i<count; i++)); do
         short="${names[$i]}"
         full="${targets[$i]}"
         if ! command -v ssh >/dev/null 2>&1; then
-            printf "  %b·%b  %-*s  %-*s  %b?%b\n" "$c_teal" "$c_reset" "$name_w" "$short" "$full_w" "$full" "$c_yellow" "$c_reset"
+            TableRow "${e_teal}·${e_reset} $short" "$full" "${e_yellow}ssh is not installed${e_reset}"
             continue
         fi
         status=0
@@ -3916,12 +4475,15 @@ Hosts() {
         wait "$pid" || status=$?
         HostSpinClear
         if [[ "$status" -eq 0 ]]; then
-            printf "  %b✔%b  %-*s  %-*s  %bok%b\n" "$c_green" "$c_reset" "$name_w" "$short" "$full_w" "$full" "$c_green" "$c_reset"
+            TableRow "${e_green}✔${e_reset} $short" "$full" "${e_green}ok${e_reset}"
         else
-            printf "  %b✘%b  %-*s  %-*s  %bfail%b\n" "$c_red" "$c_reset" "$name_w" "$short" "$full_w" "$full" "$c_red" "$c_reset"
+            TableRow "${e_red}✘${e_reset} $short" "$full" "${e_red}fail${e_reset}"
         fi
     done
-    Say info "dc move SERVICE ${names[0]}"
+    printf "\n"
+    TableEnd
+    NextCmd "dc move SERVICE ${names[0]}"
+    Foot "${count} host(s)    $NEXT_TEXT"
 }
 
 DeleteMovedService() {
@@ -4128,14 +4690,14 @@ Move() {
     Banner "move"
     if ! ValidServiceName "$folder"; then
         Say bad "Move needs a service name."
-        Say info "dc move plex root@other-host"
+        Say next "dc move plex root@other-host"
         exit 1
     fi
     host="${EXTRA_ARGS[0]:-}"
     if [[ -z "$host" || ${#EXTRA_ARGS[@]} -ne 1 ]] || ! MoveHostOk "$host"; then
         Say bad "Move needs one host."
-        Say info "dc move plex hostname"
-        Say info "dc move plex root@hostname"
+        Say next "dc move plex hostname"
+        Say next "dc move plex root@hostname"
         exit 1
     fi
     host="$(ResolveHost "$host")"
@@ -4490,7 +5052,7 @@ Exec() {
     fi
     if [[ ${#EXTRA_ARGS[@]} -eq 0 ]]; then
         Say bad "Exec needs a command."
-        Say info "dc exec plex -- bash"
+        Say next "dc exec plex -- bash"
         exit 1
     fi
     RequireComposeFile "$APPS/$folder"
@@ -4507,7 +5069,7 @@ Exec() {
     while IFS= read -r s; do
         if [[ -n "$s" && "${s,,}" == "$folder" ]]; then
             Say warn "$s is disabled in $folder."
-            Say info "dc enable $folder $s"
+            Say next "dc enable $folder $s"
             exit 1
         fi
     done < <(DisabledApps "$file")
@@ -4591,8 +5153,8 @@ EditEnv() {
     fi
     if ! ValidServiceName "$folder"; then
         Say bad "Env needs a service name."
-        Say info "dc env"
-        Say info "dc env plex"
+        Say next "dc env"
+        Say next "dc env plex"
         exit 1
     fi
     if [[ ! -d "$APPS/$folder" ]]; then
@@ -4975,7 +5537,7 @@ ToggleApp() {
     fi
     if [[ -d "$(ArchiveDir)/$name" && ! -d "$APPS/$name" ]]; then
         Say bad "Service is archived."
-        Say info "dc unarchive $name"
+        Say next "dc unarchive $name"
         exit 1
     fi
     RequireComposeFile "$APPS/$name"
@@ -5061,7 +5623,7 @@ DisableApp() {
         Say warn "Compose still selects $app. Check COMPOSE_PROFILES in your env files."
     fi
     [[ "$enabled" -eq 1 ]] || Say info "The service itself is disabled too."
-    Say info "dc enable $name $app"
+    Say next "dc enable $name $app"
 }
 
 # EnableApp <service> <file> <enabled 0|1> <app> [apps off...]
@@ -5081,10 +5643,10 @@ EnableApp() {
     while IFS= read -r a; do
         [[ -n "$a" ]] || continue
         Say warn "$app needs $a, which is disabled."
-        Say info "dc enable $name $a"
+        Say next "dc enable $name $a"
     done < <(AppProfile needs "$app" "$file" 2>/dev/null)
     if [[ "$enabled" -eq 1 ]]; then
-        Say info "dc up $name"
+        Say next "dc up $name"
     else
         Say info "The service itself is still disabled. dc enable $name"
     fi
@@ -5151,12 +5713,12 @@ Add() {
     Banner "add"
     if ! ValidServiceName "${folder:-}"; then
         Say bad "Add needs a service folder name."
-        Say info "dc add plex"
+        Say next "dc add plex"
         exit 1
     fi
     if [[ -d "$(ArchiveDir)/$folder" && ! -d "$APPS/$folder" ]]; then
         Say bad "Service is archived."
-        Say info "dc unarchive $folder"
+        Say next "dc unarchive $folder"
         exit 1
     fi
     RequireComposeFile "$APPS/$folder"
@@ -5210,8 +5772,8 @@ Add() {
         exit 1
     }
     Say ok "Added $svc_key to $folder."
-    Say info "dc envs $folder fill"
-    Say info "dc edit $folder"
+    Say next "dc envs $folder fill"
+    Say next "dc edit $folder"
     if [[ -f "$APPS/$folder/$COMPOSE_FILE" ]]; then
         answer="$(Ask "Run up for $folder now? [y/N]")"
         if [[ "$answer" == [yY] ]]; then
@@ -6833,8 +7395,8 @@ Import() {
         Say ok "Wrote ${#IMPORT_ENV_ORDER[@]} key(s) to $svc_env"
     fi
     Say warn "Disabled until you check it."
-    Say info "dc edit $folder"
-    Say info "dc up $folder"
+    Say next "dc edit $folder"
+    Say next "dc up $folder"
 }
 
 TidyFixedHeader() {
@@ -6876,8 +7438,8 @@ TidyEnv() {
             return
         fi
         Say bad "Tidy takes an optional --undo."
-        Say info "dc tidy"
-        Say info "dc tidy --undo"
+        Say next "dc tidy"
+        Say next "dc tidy --undo"
         exit 1
     fi
     Banner "tidy"
@@ -7136,21 +7698,20 @@ NextPort() {
     local floor start=""
     local -A used=()
 
-    Banner "nextport"
     floor="$(EnvStartingPort)"
     if [[ -n "${folder:-}" && "$folder" != "all" ]]; then
         if [[ "$folder" =~ ^[0-9]+$ && ${#EXTRA_ARGS[@]} -eq 0 ]]; then
             start="$folder"
         else
             Say bad "Nextport takes an optional start port."
-            Say info "dc nextport"
-            Say info "dc nextport 8080"
+            Say next "dc nextport"
+            Say next "dc nextport 8080"
             exit 1
         fi
     elif [[ ${#EXTRA_ARGS[@]} -gt 1 ]]; then
         Say bad "Nextport takes an optional start port."
-        Say info "dc nextport"
-        Say info "dc nextport 8080"
+        Say next "dc nextport"
+        Say next "dc nextport 8080"
         exit 1
     elif [[ ${#EXTRA_ARGS[@]} -eq 1 ]]; then
         start="${EXTRA_ARGS[0]}"
@@ -7168,8 +7729,12 @@ NextPort() {
     LoadEnvPorts used
     LoadListeningPorts used
     if TakeFreePort used "$start"; then
-        Say ok "$FREE_PORT"
-        Say info "Free from env files and listening ports."
+        # In a pipe or $(...), print the port alone so a script can use it.
+        if [[ -t 1 ]]; then
+            Say ok "${FREE_PORT}  ${e_dim}free in env files and listening ports${e_reset}"
+        else
+            printf '%s\n' "$FREE_PORT"
+        fi
         return 0
     fi
     Say bad "No free port from $start to 65535."
@@ -7192,10 +7757,20 @@ TakeFreePort() {
 }
 
 CheckPorts() {
-    local key value name width file
-    local -a names=()
-    declare -A ports
-    Banner "ports"
+    local key value name file dir prefix port to service notes count=0
+    local -a rows=()
+    local -A folder_of=() state_of=()
+
+    # A key belongs to the service folder its prefix names: PAPERLESS_NGX_PORT_8000
+    # is paperless-ngx.
+    while IFS= read -r dir; do
+        name="${dir%/}"
+        name="${name##*/}"
+        prefix="$(ServiceEnvPrefix "$name")"
+        folder_of["$prefix"]="$name"
+        state_of["$prefix"]="enabled"
+        [[ -f "$dir/$COMPOSE_FILE" ]] || state_of["$prefix"]="disabled"
+    done < <(ServiceDirs)
 
     while IFS= read -r file; do
         [[ -n "$file" && -f "$file" ]] || continue
@@ -7203,29 +7778,38 @@ CheckPorts() {
             key="${key//$'\r'/}"
             key="${key%"${key##*[![:space:]]}"}"
             [[ "$key" == *_PORT_* && "$key" != \#* ]] || continue
-            name="${key%%_PORT_*}"
-            name="${name^^}"
-            [[ -n "$name" ]] || continue
+            prefix="${key%%_PORT_*}"
+            prefix="${prefix^^}"
+            [[ -n "$prefix" ]] || continue
             EnvRawValue "${value//$'\r'/}"
-            value="$ENV_RAW_TEXT"
-            if [[ -n "${ports[$name]:-}" ]]; then
-                ports[$name]+="  ${value}"
-            else
-                ports[$name]="$value"
-                names+=("$name")
-            fi
+            rows+=("${ENV_RAW_TEXT}|${key}|${prefix}")
         done < "$file"
     done < <(AllEnvFiles)
 
-    if [[ ${#names[@]} -eq 0 ]]; then
+    if [[ ${#rows[@]} -eq 0 ]]; then
         Say info "No _PORT_ entries in project or service env files."
         return
     fi
-    width="$(ColumnWidth 7 "${names[@]}")"
-    printf "%b  %-*s  │  %s%b\n" "$c_dim" "$width" "service" "ports" "$c_reset"
-    while IFS= read -r name; do
-        printf "  %b%-*s%b  %b│%b  %s\n" "$c_teal" "$width" "$name" "$c_reset" "$c_dim" "$c_reset" "${ports[$name]}"
-    done < <(printf '%s\n' "${names[@]}" | sort)
+    printf "\n"
+    TableNew "rrlll" "Port" "To" "Service" "Key" "Notes"
+    while IFS='|' read -r port key prefix; do
+        [[ -n "$key" ]] || continue
+        count=$((count + 1))
+        to="${key##*_PORT_}"
+        service="${folder_of[$prefix]:-}"
+        notes=""
+        if [[ -z "$service" ]]; then
+            TableRow "$port" "$to" "${e_dim}-${e_reset}" "$key" "${e_yellow}no service folder for ${prefix}${e_reset}"
+        elif [[ "${state_of[$prefix]}" == disabled ]]; then
+            TableRow "${e_dim}${port}${e_reset}" "${e_dim}${to}${e_reset}" "${e_dim}${service}${e_reset}" \
+                "${e_dim}${key}${e_reset}" "${e_dim}disabled${e_reset}"
+        else
+            TableRow "$port" "$to" "$service" "$key" ""
+        fi
+    done < <(printf '%s\n' "${rows[@]}" | LC_ALL=C sort -t '|' -k1,1n -k2,2)
+    TableEnd
+    NextCmd "dc nextport"
+    Foot "${count} port(s)    $NEXT_TEXT"
 }
 
 
@@ -7600,25 +8184,21 @@ PrintMissingTags() {
     fi
 }
 
-PrintImageRow() {
-    local state="$1" path="$2" path_w="$3" tag="$4" tag_w="$5" img="$6"
-    local mark color tag_color
-    if [[ "$state" == "Enabled" ]]; then
-        mark="✔"
-        color="$c_green"
+# Sets IMG_NAME to image ref $1 without its tag $2 (from ImageTag) or digest.
+ImageName() {
+    local base="${1%%@*}"
+    IMG_NAME="$base"
+    [[ "$2" != "-" && "$2" != "digest" ]] && IMG_NAME="${base%":$2"}"
+    return 0
+}
+
+# Sets ELAPSED_TEXT to $1 seconds as "41s" or "1m 02s".
+ElapsedText() {
+    if (( $1 < 60 )); then
+        ELAPSED_TEXT="${1}s"
     else
-        mark="✘"
-        color="$c_red"
+        printf -v ELAPSED_TEXT '%dm %02ds' $(($1 / 60)) $(($1 % 60))
     fi
-    tag_color="$c_dim"
-    [[ "$tag" == "-" ]] && tag_color="$c_yellow"
-    printf "  %b%s%b  %-*s  %b│%b  %b%-*s%b  %b│%b  %s\n" \
-        "$color" "$mark" "$c_reset" \
-        "$path_w" "$path" \
-        "$c_dim" "$c_reset" \
-        "$tag_color" "$tag_w" "$tag" "$c_reset" \
-        "$c_dim" "$c_reset" \
-        "$img"
 }
 
 ShowImages() {
@@ -7640,15 +8220,15 @@ ShowImages() {
     local dir path path_lc state file img tag row_key
     local -a disp_path=() disp_state=() disp_tag=() disp_img=()
     local tag_width i
-    local answer img_ref include_disabled=0 pull_enabled=0 arg title
+    local answer img_ref include_disabled=0 pull_enabled=0 arg foot untagged=0
 
     for arg in "${EXTRA_ARGS[@]}"; do
         case "$arg" in
             --pull) mode="pull" ;;
             -*)
                 Say bad "Images takes an optional service and --pull."
-                Say info "dc images plex"
-                Say info "dc images plex --pull"
+                Say next "dc images plex"
+                Say next "dc images plex --pull"
                 exit 1
                 ;;
             *)
@@ -7660,14 +8240,6 @@ ShowImages() {
                 ;;
         esac
     done
-    title="images"
-    [[ "$mode" == "pull" ]] && title="images pull"
-    if [ -n "$folder" ] && [ "$folder" != "all" ]; then
-        Banner "$title $folder"
-    else
-        Banner "$title"
-    fi
-
     while IFS= read -r dir; do
         path="$(basename "$dir")"
         path_lc="${path,,}"
@@ -7725,14 +8297,11 @@ ShowImages() {
         fi
     done
 
+    printf "\n"
     if [[ "$count" -gt 0 ]]; then
-        local svc_width
         local -a en_idx=() dis_idx=()
-        local idx
-        svc_width="$(ColumnWidth 7 "${disp_path[@]}")"
-        tag_width="$(ColumnWidth 3 "${disp_tag[@]}")"
-        printf "%b     %-*s  │  %-*s  │  %s%b\n" "$c_dim" \
-            "$svc_width" "service" "$tag_width" "tag" "image" "$c_reset"
+        local idx svc note prev_svc=""
+        local -A first_svc=()
         for i in "${!disp_path[@]}"; do
             if [[ "${disp_state[$i]}" == "Enabled" ]]; then
                 en_idx+=("$i")
@@ -7740,27 +8309,57 @@ ShowImages() {
                 dis_idx+=("$i")
             fi
         done
+        TableNew "llll" "Service" "Image" "Tag" "Notes"
         for idx in "${en_idx[@]}"; do
-            PrintImageRow "${disp_state[$idx]}" "${disp_path[$idx]}" "$svc_width" "${disp_tag[$idx]}" "$tag_width" "${disp_img[$idx]}"
+            path="${disp_path[$idx]}"
+            img="${disp_img[$idx]}"
+            tag="${disp_tag[$idx]}"
+            ImageName "$img" "$tag"
+            note=""
+            if [[ "$tag" == "-" ]]; then
+                tag="${e_yellow}(none)${e_reset}"
+                note="${e_yellow}pulls as latest${e_reset}"
+            elif [[ -n "${first_svc[$img]+x}" && "${first_svc[$img]}" != "$path" ]]; then
+                note="${e_dim}also in ${first_svc[$img]}${e_reset}"
+            fi
+            [[ -n "${first_svc[$img]+x}" ]] || first_svc["$img"]="$path"
+            # The service name is shown once per group of images.
+            svc=""
+            [[ "$path" != "$prev_svc" ]] && svc="${e_green}✔${e_reset} $path"
+            prev_svc="$path"
+            TableRow "$svc" "$IMG_NAME" "$tag" "$note"
         done
-        if [[ ${#en_idx[@]} -gt 0 && ${#dis_idx[@]} -gt 0 ]]; then
-            printf "\n  %bdisabled%b\n" "$c_dim" "$c_reset"
-        fi
+        [[ ${#en_idx[@]} -gt 0 && ${#dis_idx[@]} -gt 0 ]] && TableRule
+        prev_svc=""
         for idx in "${dis_idx[@]}"; do
-            PrintImageRow "${disp_state[$idx]}" "${disp_path[$idx]}" "$svc_width" "${disp_tag[$idx]}" "$tag_width" "${disp_img[$idx]}"
+            path="${disp_path[$idx]}"
+            tag="${disp_tag[$idx]}"
+            ImageName "${disp_img[$idx]}" "$tag"
+            [[ "$tag" == "-" ]] && tag="(none)"
+            svc=""
+            [[ "$path" != "$prev_svc" ]] && svc="○ $path"
+            prev_svc="$path"
+            TableRow "${e_dim}${svc}${e_reset}" "${e_dim}${IMG_NAME}${e_reset}" "${e_dim}${tag}${e_reset}" "${e_dim}disabled${e_reset}"
         done
+        TableEnd
     fi
 
-    printf "\n"
-    Say info "${count} listed · ${#pull_refs[@]} unique."
-    if [ ${#disabled_only_refs[@]} -gt 0 ]; then
-        Say warn "${#disabled_only_refs[@]} image(s) are only used by disabled services."
-    fi
+    for img_ref in "${pull_refs[@]}"; do
+        [[ "$(ImageTag "$img_ref")" == "-" ]] && untagged=$((untagged + 1))
+    done
+    foot="${count} listed · ${#pull_refs[@]} unique"
+    [[ "$untagged" -gt 0 ]] && foot+=" · ${e_yellow}${untagged} without a tag${e_reset}"
+    [[ ${#disabled_only_refs[@]} -gt 0 ]] && foot+=" · ${e_dim}${#disabled_only_refs[@]} only in disabled services${e_reset}"
 
     if [ "$mode" != "pull" ]; then
-        PrintMissingTags "${pull_refs[@]}"
+        if [[ "$count" -gt 0 ]]; then
+            NextCmd "dc images${folder:+ $folder} --pull"
+            foot+="    $NEXT_TEXT"
+        fi
+        Foot "$foot"
         return 0
     fi
+    Foot "$foot"
 
     if [ ${#enabled_refs[@]} -eq 0 ] && [ ${#disabled_only_refs[@]} -eq 0 ]; then
         Say info "No images to pull."
@@ -7823,13 +8422,13 @@ ShowImages() {
     local status_dir current_count stale_count missing_count max_checks=8
     local check_i result_line pull_status
 
-    Say info "Checking ${#chosen_refs[@]} image(s) against the registry."
+    [[ -t 1 ]] || Say info "Checking ${#chosen_refs[@]} image(s) against the registry."
     LoadLocalDigests
     status_dir="$(mktemp -d)"
     check_i=0
     for img_ref in "${chosen_refs[@]}"; do
         if [[ -t 1 ]]; then
-            printf "\r\033[K  %b·%b  %d/%d" "$c_teal" "$c_reset" "$((check_i+1))" "${#chosen_refs[@]}"
+            printf "\r\033[K  %b·%b  Checking %d/%d against the registry" "$c_teal" "$c_reset" "$((check_i+1))" "${#chosen_refs[@]}"
         fi
         printf '%s\n' "$img_ref" > "$status_dir/$check_i.ref"
         (
@@ -7874,38 +8473,88 @@ ShowImages() {
     rm -rf "$status_dir"
     [[ -t 1 ]] && printf "\r\033[K"
 
-    Say ok "${current_count} image(s) already match the registry."
-    if [[ "$missing_count" -gt 0 ]]; then
-        Say warn "${missing_count} image(s) stay on disk because that tag is no longer on the registry:"
-        for img_ref in "${missing_refs[@]}"; do
-            printf "  %b·%b  %s\n" "$c_yellow" "$c_reset" "$img_ref"
-        done
+    if [[ "$stale_count" -eq 0 && "$missing_count" -eq 0 ]]; then
+        Say ok "${current_count} image(s) already match the registry. Nothing to pull."
+        return 0
     fi
+    TableNew "lll" "Image" "Tag" "Status"
+    for img_ref in "${stale_refs[@]}"; do
+        tag="$(ImageTag "$img_ref")"
+        ImageName "$img_ref" "$tag"
+        [[ "$tag" == "-" ]] && tag="${e_yellow}(none)${e_reset}"
+        TableRow "${e_yellow}↓${e_reset} $IMG_NAME" "$tag" "${e_yellow}update available${e_reset}"
+    done
+    for img_ref in "${missing_refs[@]}"; do
+        tag="$(ImageTag "$img_ref")"
+        ImageName "$img_ref" "$tag"
+        TableRow "${e_yellow}!${e_reset} $IMG_NAME" "$tag" "${e_yellow}tag is no longer on the registry, kept on disk${e_reset}"
+    done
+    if [[ "$current_count" -gt 0 ]]; then
+        TableRule
+        TableRow "${e_green}✔${e_reset} ${e_dim}${current_count} more${e_reset}" "" "${e_green}current${e_reset}"
+    fi
+    TableEnd
     if [[ "$stale_count" -eq 0 ]]; then
         Say ok "Nothing to pull."
         return 0
     fi
-    Say warn "${stale_count} image(s) have updates:"
-    for img_ref in "${stale_refs[@]}"; do
-        printf "  %b↓%b  %s\n" "$c_yellow" "$c_reset" "$img_ref"
-    done
 
+    # Pull one image at a time. Docker's own output is kept in a file and shown
+    # only for a pull that fails; a spinner with the elapsed time stands in for it.
+    local pull_out pull_pid pull_start pull_rc spin='|/-\' tick=0
+    local -a failed_refs=() failed_logs=()
+    local line
     total=$stale_count
     index=1
+    pull_out="$(mktemp)" || {
+        Say bad "Could not create a temporary file."
+        exit 1
+    }
+    TableNew "lllr" "#" "Image" "Result" "Time"
     for img_ref in "${stale_refs[@]}"; do
-        printf "  %b↓%b  %3d/%-3d  %s\n" "$c_yellow" "$c_reset" "$index" "$total" "$img_ref"
-        if ! docker pull "$img_ref"; then
-            Say bad "Failed to pull $img_ref"
+        pull_start=$SECONDS
+        docker pull "$img_ref" >"$pull_out" 2>&1 &
+        pull_pid=$!
+        while kill -0 "$pull_pid" 2>/dev/null; do
+            if [[ -t 2 ]]; then
+                tick=$(( (tick + 1) % 4 ))
+                ElapsedText $((SECONDS - pull_start))
+                printf '\r\033[K  %b%s%b  %d/%d  %s  %b%s%b' "$c_teal" "${spin:tick:1}" "$c_reset" \
+                    "$index" "$total" "$img_ref" "$c_dim" "$ELAPSED_TEXT" "$c_reset" >&2
+            fi
+            sleep 0.2
+        done
+        pull_rc=0
+        wait "$pull_pid" || pull_rc=$?
+        [[ -t 2 ]] && printf '\r\033[K' >&2
+        ElapsedText $((SECONDS - pull_start))
+        if [[ "$pull_rc" -eq 0 ]]; then
+            TableRow "$index/$total" "${e_green}✔${e_reset} $img_ref" "${e_green}pulled${e_reset}" "$ELAPSED_TEXT"
+        else
+            TableRow "$index/$total" "${e_red}✘${e_reset} $img_ref" "${e_red}failed${e_reset}" "$ELAPSED_TEXT"
             failed=$((failed+1))
+            failed_refs+=("$img_ref")
+            failed_logs+=("$(tail -n 8 "$pull_out")")
         fi
         index=$((index+1))
+    done
+    rm -f "$pull_out"
+    TableEnd
+    for i in "${!failed_refs[@]}"; do
+        local -a lines=()
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && lines+=("$line")
+        done <<< "${failed_logs[$i]}"
+        Panel "$e_red" "${e_red}✘ ${failed_refs[$i]}${e_reset}" "${lines[@]}"
     done
 
     if [ "$failed" -gt 0 ]; then
         Say bad "$failed image(s) failed to pull."
         exit 1
     fi
-    Say ok "Pulled ${total} image(s)."
+    # Running containers keep the old image until they are created again.
+    NextCmd "dc up ${folder:-all}"
+    Foot "Pulled ${total} image(s) · ${current_count} already current    $NEXT_TEXT"
 }
 
 Key() {
@@ -7921,8 +8570,8 @@ Key() {
     fi
     if [[ ${#EXTRA_ARGS[@]} -gt 1 ]] || { [[ -n "$host" ]] && ! MoveHostOk "$host"; }; then
         Say bad "Host add takes an optional host."
-        Say info "dc host add"
-        Say info "dc host add root@other-host"
+        Say next "dc host add"
+        Say next "dc host add root@other-host"
         exit 1
     fi
     if [[ -n "$host" ]]; then
@@ -8038,8 +8687,8 @@ Host() {
             ;;
         *)
             Say bad "Use host add or host list."
-            Say info "dc host add root@other-host"
-            Say info "dc host list"
+            Say next "dc host add root@other-host"
+            Say next "dc host list"
             exit 1
             ;;
     esac
@@ -8050,7 +8699,7 @@ Setup() {
         bashrc) PrintBashrc ;;
         *)
             Say bad "Use setup or setup bashrc."
-            Say info "dc setup"
+            Say next "dc setup"
             exit 1
             ;;
     esac
@@ -8351,7 +9000,7 @@ ScheduleMigrate() {
             new_action="${renamed%% *}"
             if [[ -n "${taken[$new_action]+x}" ]]; then
                 Say warn "$SCHED_ACTION is now $renamed, and $new_action is already scheduled."
-                Say info "dc schedule remove $SCHED_ACTION"
+                Say next "dc schedule remove $SCHED_ACTION"
                 continue
             fi
             stale+=("$SCHED_ACTION")
@@ -8359,7 +9008,7 @@ ScheduleMigrate() {
             Say warn "$SCHED_ACTION is now $renamed."
         else
             Say warn "$SCHED_ACTION is no longer an action."
-            Say info "dc schedule remove $SCHED_ACTION"
+            Say next "dc schedule remove $SCHED_ACTION"
         fi
     done
     [[ ${#stale[@]} -gt 0 ]] || return 0
@@ -8430,10 +9079,11 @@ ScheduleList() {
     ScheduleLoadLines
     if [[ ${#SCHED_LINES[@]} -eq 0 ]]; then
         Say info "No scheduled actions."
-        Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
+        Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
         return 0
     fi
     default_dir="$(ScheduleLogDir)"
+    TableNew "lll" "Action" "When" "Notes"
     for line in "${SCHED_LINES[@]}"; do
         ScheduleParseLine "$line" || continue
         label="$SCHED_ACTION"
@@ -8441,9 +9091,9 @@ ScheduleList() {
         expr="${line%% cd *}"
         expr="${expr%"${expr##*[![:space:]]}"}"
         if ScheduleAllowed "$SCHED_ACTION"; then
-            printf "  %b✔%b  %b%-16s%b  %s\n" "$c_green" "$c_reset" "$c_teal" "$label" "$c_reset" "$expr"
+            TableRow "${e_green}✔${e_reset} $label" "$expr" ""
         else
-            printf "  %b✘%b  %b%-16s%b  %s\n" "$c_red" "$c_reset" "$c_teal" "$label" "$c_reset" "$expr"
+            TableRow "${e_red}✘${e_reset} $label" "$expr" "${e_red}this action can no longer be scheduled${e_reset}"
         fi
         log="$(ScheduleJobLog "$line" "$SCHED_ACTION")"
         dir="${log%/*}"
@@ -8451,12 +9101,14 @@ ScheduleList() {
         [[ "$dir" == "$default_dir" ]] || elsewhere=$((elsewhere + 1))
         count=$((count + 1))
     done
+    printf "\n"
+    TableEnd
+    NextCmd "dc schedule logs"
     if [[ "$elsewhere" -gt 0 ]]; then
-        Say info "logs in $default_dir · $elsewhere elsewhere · dc schedule logs"
+        Foot "$count scheduled action(s) · ${e_dim}logs in $default_dir · $elsewhere elsewhere${e_reset}    $NEXT_TEXT"
     else
-        Say info "logs in $default_dir · dc schedule logs"
+        Foot "$count scheduled action(s) · ${e_dim}logs in ${default_dir}${e_reset}    $NEXT_TEXT"
     fi
-    Say ok "$count scheduled action(s)."
 }
 
 # Sets SCHED_TODAY and SCHED_YESTERDAY (YYYY-MM-DD). Yesterday is taken from
@@ -8508,7 +9160,6 @@ ScheduleLastRun() {
 # Table of scheduled jobs: action, when, last run, and log file.
 ScheduleLogsTable() {
     local line expr count=0 label log base dir default_dir i
-    local label_w=16 when_w=11 last_w=8 log_w=3
     local -a labels=() whens=() marks=() lasts=() bases=() actions=()
     local -A dir_count=()
     local -a dir_order=()
@@ -8516,7 +9167,7 @@ ScheduleLogsTable() {
     ScheduleLoadLines
     if [[ ${#SCHED_LINES[@]} -eq 0 ]]; then
         Say info "No scheduled actions."
-        Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
+        Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
         return 0
     fi
     ScheduleDays
@@ -8544,31 +9195,23 @@ ScheduleLogsTable() {
         else
             dir_count["$dir"]=$((dir_count["$dir"] + 1))
         fi
-        (( ${#label} > label_w )) && label_w=${#label}
-        (( ${#expr} > when_w )) && when_w=${#expr}
-        (( ${#LAST_TEXT} > last_w )) && last_w=${#LAST_TEXT}
-        (( ${#base} > log_w )) && log_w=${#base}
         count=$((count + 1))
     done
-    printf "  %b%-*s  %-*s  %-*s  %s%b\n" "$c_dim" "$label_w" "action" "$when_w" "when" \
-        "$((last_w + 2))" "last run" "log" "$c_reset"
-    for ((i = 0; i < count; i++)); do
-        printf "  %b%-*s%b  %-*s  %b %-*s  %b%s%b\n" \
-            "$c_teal" "$label_w" "${labels[$i]}" "$c_reset" \
-            "$when_w" "${whens[$i]}" \
-            "${marks[$i]}" "$last_w" "${lasts[$i]}" \
-            "$c_dim" "${bases[$i]}" "$c_reset"
-    done
     printf "\n"
-    Say info "dc schedule logs ${actions[0]} shows its runs by day"
+    TableNew "llll" "Action" "When" "Last run" "Log"
+    for ((i = 0; i < count; i++)); do
+        printf -v label '%b' "${marks[$i]}"
+        TableRow "${e_teal}${labels[$i]}${e_reset}" "${whens[$i]}" "$label ${lasts[$i]}" "${e_dim}${bases[$i]}${e_reset}"
+    done
+    TableEnd
+    Foot "$count scheduled action(s) · ${e_dim}dc schedule logs ${actions[0]} shows its runs by day${e_reset}"
     for dir in "${dir_order[@]}"; do
         if [[ "$dir" == "$default_dir" ]]; then
-            Say info "$dir"
+            Foot "${e_dim}${dir}${e_reset}"
         else
-            Say info "$dir (${dir_count[$dir]})"
+            Foot "${e_dim}${dir} (${dir_count[$dir]})${e_reset}"
         fi
     done
-    Say ok "$count scheduled action(s)."
 }
 
 # ScheduleLogView <log> <runs to show, 0 = all> <action>
@@ -8686,14 +9329,14 @@ ScheduleLogsShow() {
             want=$((10#$arg))
         else
             Say bad "Logs takes a number of runs or --all."
-            Say info "dc schedule logs $action 30"
-            Say info "dc schedule logs $action --all"
+            Say next "dc schedule logs $action 30"
+            Say next "dc schedule logs $action --all"
             exit 1
         fi
     done
     if [[ ! "$action" =~ ^[a-z0-9-]+$ ]]; then
         Say bad "Logs needs a scheduled action name."
-        Say info "dc schedule logs images"
+        Say next "dc schedule logs images"
         exit 1
     fi
     ScheduleLoadLines
@@ -8711,7 +9354,7 @@ ScheduleLogsShow() {
         log="$(ScheduleLogFile "$action")"
         if [[ ! -f "$log" ]]; then
             Say bad "No schedule for $action."
-            Say info "dc schedule logs"
+            Say next "dc schedule logs"
             exit 1
         fi
         label="$action"
@@ -8753,12 +9396,12 @@ ScheduleAdd() {
             Say info "$action is now $renamed."
         fi
         Say info "$(ActionsWithFlag j)"
-        Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
+        Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
         exit 1
     fi
     if [[ $# -lt 5 ]]; then
         Say bad "Cron needs five fields. Quote the stars so the shell keeps them."
-        Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
+        Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
         exit 1
     fi
     nopts=$(( $# - 5 ))
@@ -8778,7 +9421,7 @@ ScheduleAdd() {
     done
     if ! ScheduleCronExprOk "${fields[@]}"; then
         Say bad "Cron needs five fields. Quote the stars so the shell keeps them."
-        Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
+        Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
         exit 1
     fi
     expr="${fields[*]}"
@@ -8823,7 +9466,7 @@ ScheduleRemove() {
 
     if [[ ! "$action" =~ ^[a-z0-9-]+$ ]]; then
         Say bad "Remove needs a scheduled action name."
-        Say info "dc schedule remove images"
+        Say next "dc schedule remove images"
         exit 1
     fi
     while IFS= read -r line; do
@@ -8859,12 +9502,13 @@ ScheduleRemove() {
 Schedule() {
     local sub
 
-    Banner "schedule"
+    sub="${EXTRA_ARGS[0]:-list}"
+    # The listings are tables with no banner; the rest do work.
+    [[ "$sub" == "list" || "$sub" == "logs" || "$sub" == "log" ]] || Banner "schedule"
     if ! command -v crontab >/dev/null 2>&1; then
         Say bad "crontab is required."
         exit 1
     fi
-    sub="${EXTRA_ARGS[0]:-list}"
     case "$sub" in
         list|"")
             ScheduleList
@@ -8878,18 +9522,18 @@ Schedule() {
         remove|rm)
             if [[ ${#EXTRA_ARGS[@]} -ne 2 ]]; then
                 Say bad "Remove needs one action."
-                Say info "dc schedule remove images"
+                Say next "dc schedule remove images"
                 exit 1
             fi
             ScheduleRemove "${EXTRA_ARGS[1]}"
             ;;
         *)
             Say bad "Use list, logs, add, or remove."
-            Say info "dc schedule"
-            Say info "dc schedule logs"
-            Say info "dc schedule logs images"
-            Say info "dc schedule add images --pull 0 4 '*' '*' '*'"
-            Say info "dc schedule remove images"
+            Say next "dc schedule"
+            Say next "dc schedule logs"
+            Say next "dc schedule logs images"
+            Say next "dc schedule add images --pull 0 4 '*' '*' '*'"
+            Say next "dc schedule remove images"
             exit 1
             ;;
     esac
@@ -8949,8 +9593,8 @@ Docs() {
     fi
     if [[ ${#EXTRA_ARGS[@]} -gt 1 ]]; then
         Say bad "Docs takes an optional topic."
-        Say info "dc docs"
-        Say info "dc docs images"
+        Say next "dc docs"
+        Say next "dc docs images"
         exit 1
     fi
 
@@ -8963,7 +9607,7 @@ Docs() {
     fi
     if [[ -z "$topic" ]]; then
         Say info "Full reference: $file"
-        Say info "dc docs images"
+        Say next "dc docs images"
         DocsShowFile "$file"
         return 0
     fi

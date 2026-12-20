@@ -42,7 +42,21 @@ Status lines use the same marks across the UI:
 | ! | warning |
 | · | info |
 | ↓ | pull / download |
+| ↑ | changed by this run |
+| → | a command to run next |
+| ○ | disabled |
+| ▢ | archived |
 | ? | prompt |
+
+### Tables
+
+Listings (`list`, `ps`, `issue`, `stats`, `images`, `ports`, `envs`, `where`, `unused`, `archive`, `host list`, `schedule`) print a boxed grid with no banner, then one footer line with counts and, where it helps, the next command after `→`. Log tails and errors print in a box with the title in its top border.
+
+On a terminal, a table wider than the window has its widest column cut with `…` until it fits. Output that goes to a pipe, a file, or a schedule log is never cut. Set `COMPOSE_COLUMNS` to choose the width yourself:
+
+```bash
+COMPOSE_COLUMNS=100 dc issue
+```
 
 ### Non-interactive runs
 
@@ -64,7 +78,7 @@ dc up
 
 `up` can be scheduled. The job runs every enabled service; services already running stay unchanged.
 
-With no service name, asks whether to loop all services. Batch mode prints one brief line per service when nothing changes; Compose output stays on screen when something changes or fails. Loads the project `.env` plus any env files in that service’s folder. If the named service is **disabled**, asks to enable it and continue (`start`, `restart`, and `build` do the same). Apps turned off with `dc disable <service> <app>` are skipped; naming one (`dc up media worker`) asks to enable it first.
+With no service name, asks whether to loop all services. Batch mode (`up`, `start`, `stop`, `restart`, `pause`, `unpause`, `down` over every service) prints one table row per service as it finishes: `✔ unchanged`, `↑ changed` with what changed (`1 recreated, 1 started`), or `✘ failed` with the last error line. While a service runs, a progress line shows its number, name, elapsed time, and the latest Compose line. The full Compose output of a failed service, and of a changed one that printed anything besides container status, follows the table under `── name ──`. The footer counts unchanged, changed, and failed, and the total time. Loads the project `.env` plus any env files in that service’s folder. If the named service is **disabled**, asks to enable it and continue (`start`, `restart`, and `build` do the same). Apps turned off with `dc disable <service> <app>` are skipped; naming one (`dc up media worker`) asks to enable it first.
 
 ### down
 
@@ -151,7 +165,7 @@ Prefers an enabled compose file; a disabled file is allowed with a warning.
 
 ### list
 
-List service folders with Compose project status and an **env** column (`yes` when the folder has a service env file, `-` otherwise). Enabled first, then dim `disabled`, then dim `archived`. Footer counts all three. A service with apps turned off by `dc disable <service> <app>` shows them after the status (`· off: worker`).
+List service folders in a table: service, status, **up** (running containers out of all, `2/3`), **env** (`yes` when the folder has a service env file, `-` otherwise), and notes. Status is `running` (✔), `degraded` (! — some containers are not running), `down` (✘), or `no container` (·) when nothing has been created yet. Notes say what is wrong (`1 restarting`, `1 exited`) and list apps turned off by `dc disable <service> <app>` (`off: worker`). Enabled first, then dim `○ disabled`, then dim `▢ archived`. The footer counts all three and points at `dc issue` when a service needs attention.
 
 ```bash
 dc list
@@ -159,7 +173,7 @@ dc list
 
 ### ps
 
-Show containers in a table: service, name, status, ports. Empty published ports stay aligned (unit separator parsing). Status is colorized (unhealthy/restarting yellow, up/healthy green, exited/dead red).
+Show containers in a table: service, container, state, uptime, ports. The service name prints once per group; containers that do not belong to a service folder come last as `(not dc)`. State is one word (`healthy`, `running`, `unhealthy`, `restarting`, `exited (1)`) with a mark and color (green ok, yellow unhealthy or restarting, red exited or dead). Uptime is short (`2d`, `3w`); for a stopped or restarting container it is how long ago (`14s ago`). Ports show `host→container`, or one number when both match. The footer counts each state and points at `dc issue` when something is wrong.
 
 ```bash
 dc ps
@@ -170,7 +184,7 @@ dc ps plex
 
 List containers that need attention: unhealthy, restarting, dead, created-never-started, or exited with a real failure. Skips healthy/running, clean exits (0), normal SIGTERM (143), and plain 137 stops that are not OOM and have zero restarts.
 
-Each block includes a short hint, a suggested next command (`dc logs`, `dc start`, `dc up`, or docker equivalents), and a short log tail (except created). Exit code stays 0 when issues are found.
+A summary table comes first: service, container, state, and **why** (a short hint, plus how long ago it stopped). Under it, one box per container holds the failing health check output, when there is one, and a short log tail (except created). The last lines give the count and the next commands to run (`dc logs`, `dc start`, `dc up`, or docker equivalents), each listed once. Exit code stays 0 when issues are found.
 
 ```bash
 dc issue
@@ -196,7 +210,7 @@ dc top plex
 
 ### stats
 
-One-shot CPU, memory, and network for running containers only (`docker stats --no-stream`). Optional service filter.
+One-shot CPU, memory, and network for running containers only (`docker stats --no-stream`). Optional service filter. Rows are sorted by CPU, highest first; CPU at 50% or more is yellow. The last row totals CPU and memory.
 
 ```bash
 dc stats
@@ -205,7 +219,7 @@ dc stats plex
 
 ### images
 
-List compose images and tags for each service folder. Enabled rows first, then disabled. Tag `-` is highlighted.
+List compose images for each service folder in a table: service, image, tag, notes. The service name prints once per group. An image with no tag shows `(none)` and `pulls as latest`; an image another service already listed shows `also in <service>`. Enabled rows first, then disabled. The footer counts listed, unique, untagged, and disabled-only images.
 
 ```bash
 dc images
@@ -214,7 +228,7 @@ dc images --pull
 dc images plex --pull
 ```
 
-With `--pull`, pull images that differ from the registry. Compares local digests to the registry index or platform manifest. Skips images that already match. Lists updates with ↓ marks, then pulls them.
+With `--pull`, pull images that differ from the registry. Compares local digests to the registry index or platform manifest. Skips images that already match. A table lists each update (`↓ update available`), tags the registry no longer has, and one row counting the images that are current. Images are then pulled one at a time, with one row each: `✔ pulled` or `✘ failed`, and how long it took. Docker's layer progress is hidden behind a progress line; when a pull fails, its last output lines print in a red box. The footer ends with `→ dc up` for the same service.
 
 Interactive prompts with `--pull`:
 
@@ -243,7 +257,7 @@ dc cmd plex -- config
 
 ### ports
 
-Show `*_PORT_*` keys from the project `.env` and every service-folder env file, grouped by service prefix.
+Show `*_PORT_*` keys from the project `.env` and every service-folder env file, sorted by host port. Columns: port, **to** (the container port in the key name), service, key, notes. Rows of disabled services are dim. A key whose prefix matches no service folder says so in notes.
 
 ```bash
 dc ports
@@ -256,7 +270,10 @@ Print the next free host port. Starts at `STARTING_PORT` from `.env` (default **
 ```bash
 dc nextport
 dc nextport 8080
+port="$(dc nextport)"
 ```
+
+When the output is not a terminal (a pipe, `$(…)`), only the number is printed.
 
 ### df
 
@@ -289,7 +306,7 @@ dc schedule add clean --yes 0 3 '*' '*' 0
 
 ### enable
 
-Rename the disabled compose file to the enabled name so Compose can manage it. Lists any apps inside it that are still off.
+Rename the disabled compose file to the enabled name so Compose can manage it. Lists any apps inside it that are still off, then shows `→ dc up <service>`.
 
 With an app name, turns one app back on instead: removes `disabled` from its `profiles` (and drops the `profiles` line when nothing else is listed). Warns when the app depends on another disabled app.
 
@@ -458,7 +475,7 @@ With no service name, opens the project `.env`. With a service name, opens that 
 
 ### envs
 
-List `${VAR}` / `$VAR` names referenced in a service’s compose file as a table with a **from** column: `shared` (project `.env`) or `service` (that folder’s env file). Rows sort by source (`shared`, then `service`, then unset), then name A–Z. Last file wins when both define the key. Add `values` for an expanded value column (nested refs like `${MEDIA}/photos` resolve the same way Compose does). Unset keys show `-`.
+List `${VAR}` / `$VAR` names referenced in a service’s compose file as a table with a **from** column: `shared` (project `.env`) or `service` (that folder’s env file). Rows sort by source (`shared`, then `service`, then unset), then name A–Z, with a rule between the groups. Last file wins when both define the key. Add `values` for an expanded value column (nested refs like `${MEDIA}/photos` resolve the same way Compose does). Unset keys show `-`. The footer says `all set`, or counts the unset keys and points at `dc envs <service> fill`.
 
 `fill` creates `$APPS/<service>/.env` if needed and appends every unset compose var as `KEY=` (empty value), then offers to open the editor.
 
@@ -480,7 +497,7 @@ dc envs plex extract
 
 ### where
 
-Show which services reference an env var. Scans every service’s compose file and service env files for `${VAR}` / `$VAR`. Notes when the project `.env` defines it. Table columns: service, enabled/disabled state, and **in** (`compose`, `env`, or both). Sorted by service name A–Z.
+Show which services reference an env var. Scans every service’s compose file and service env files for `${VAR}` / `$VAR`. Notes when the project `.env` defines it. Table columns: service, enabled/disabled state, and **used in** (`compose`, `env`, or both). Sorted by service name A–Z.
 
 ```bash
 dc where MEDIA
@@ -608,7 +625,7 @@ dc host
 ```
 
 - **add [user@host]** — create or reuse an SSH key (`~/.ssh/id_ed25519` preferred, empty passphrase when creating). With a host: ask before `ssh-copy-id`, then verify BatchMode connect, and remember `host` → `user@host` for short-name moves. Without a host: print the install command and a sample `ssh-copy-id` line.
-- **list** (default) — list saved short host names, show `connects as`, and probe whether `move` can connect (✔ ok / ✘ fail). While each host is checked, a spinner shows `checking HOST (n/total)`.
+- **list** (default) — table of saved short host names, `connects as`, and whether `move` can connect (✔ ok / ✘ fail). While each host is checked, a spinner shows `checking HOST (n/total)`; the table prints once every host has answered.
 
 ### setup
 
@@ -634,7 +651,7 @@ dc schedule add update 0 5 '*' '*' 0
 dc schedule remove images
 ```
 
-- **list** (default) — show managed jobs and cron times; one footer line points at the log directory and `dc schedule logs`
+- **list** (default) — table of managed jobs and cron times; one footer line points at the log directory and `dc schedule logs`
 - **logs** — table of action, when, last run (✔ ok, ✘ failed, ? unfinished), and log basename; full directories listed under the table (counts when a job logs outside the default `.logs/`)
 - **logs ACTION [N|--all]** — that job's last N runs (default 10) under one heading per day (`Today`, `Yesterday`, then the date), each with its start time, result, and how long it took. `--all` shows every run, plus output from before run times were logged.
 - **add ACTION [options] m h dom mon dow** — options from that action (for example `images --pull`, `clean --yes`, `update --check`, `host list`), then five cron fields; asks before writing
@@ -663,12 +680,14 @@ With no topic, opens `DOCS.md` in `less` / `more` when available, otherwise prin
 
 ### help
 
-Print grouped action list (Run, Check, Services, Script) and usage examples.
+Print usage examples, then one box per group of actions (Run, Check, Services, Script).
 
 ```bash
 dc help
 compose.sh -h
 ```
+
+`dc` with no action prints a short table of the most used actions and exits 1. An action that does not exist prints an error box, suggests the nearest name when one is within two letters (`dc lsit` → `Did you mean list?`), and exits 1 without printing the full help.
 
 ---
 
